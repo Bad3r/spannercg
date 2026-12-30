@@ -3364,12 +3364,16 @@ export class ToolHandler {
         const isQual = /[.\/]|::/.test(t);
         const raw = tierPrefetch?.get(t) ?? (isQual ? (await this.findAllSymbols(cg, t)).nodes : await cg.getNodesByName(t));
         // Nix options are `variable` nodes, so the CALLABLE filter below would
-        // discard them. Keep findAllSymbols' order (declaration, exact writes,
-        // descendants): body size says nothing about which one was asked for.
+        // discard them. Order: declaration, exact writes, descendants. Body size
+        // says nothing about which one was asked for.
         const optionHits = isQual ? raw.filter((n) => isNixOptionHit(n, t) && !isTestPath(n.filePath)) : [];
-        if (optionHits.length > 0) {
-          const exact = optionHits.filter((n) => n.name.replace(/^(?:options|config)\./, '') === t.replace(/^(?:options|config)\./, ''));
-          const picks = (exact.length > 0 ? exact : optionHits).slice(0, 4);
+        const optionDecls = isQual && !optionHits.some((n) => n.name === `options.${t.replace(/^(?:options|config)\./, '')}`)
+          ? await this.findIndirectNixDeclarations(cg, t, isTestPath)
+          : [];
+        if (optionHits.length > 0 || optionDecls.length > 0) {
+          const bare = t.replace(/^(?:options|config)\./, '');
+          const exact = optionHits.filter((n) => n.name.replace(/^(?:options|config)\./, '') === bare);
+          const picks = [...optionDecls, ...(exact.length > 0 ? exact : optionHits)].slice(0, 4);
           for (const n of picks) {
             if (!subgraph.nodes.has(n.id)) subgraph.nodes.set(n.id, n);
             namedSeedIds.add(n.id);
@@ -3457,6 +3461,7 @@ export class ToolHandler {
     // and the file node alone is an envelope that forms none.
     const namedPathFiles = new Set<string>();
     const NAMED_FILE_SYMBOL_CAP = 60;
+    const namedFileSymbolsDropped = new Map<string, Node[]>();
     const namedFileSymbols = await Promise.all(namedPathNodes.map((n) => cg.getNodesInFile(n.filePath)));
     for (const [i, fileNode] of namedPathNodes.entries()) {
       namedPathFiles.add(fileNode.filePath);
@@ -3465,9 +3470,10 @@ export class ToolHandler {
       tierSeedIds.add(fileNode.id);
       const symbols = namedFileSymbols[i]!
         .filter((n) => n.kind !== 'file' && n.kind !== 'import' && n.kind !== 'export')
-        .sort((a, b) => a.startLine - b.startLine)
-        .slice(0, NAMED_FILE_SYMBOL_CAP);
-      for (const n of symbols) if (!subgraph.nodes.has(n.id)) subgraph.nodes.set(n.id, n);
+        .sort((a, b) => a.startLine - b.startLine);
+      for (const n of symbols.slice(0, NAMED_FILE_SYMBOL_CAP)) if (!subgraph.nodes.has(n.id)) subgraph.nodes.set(n.id, n);
+      const dropped = symbols.filter((n) => !subgraph.nodes.has(n.id));
+      if (dropped.length > 0) namedFileSymbolsDropped.set(fileNode.filePath, dropped);
     }
 
     // Step 2: Group nodes by file, score by relevance
@@ -4073,7 +4079,8 @@ export class ToolHandler {
       // the file's other ~80 symbols + the redundant subclasses collapse to one line each.
       const spareNamed = group.nodes.some(n => flow.uniqueNamedNodeIds.has(n.id));
       const fileDefinesSuper = await definesPolymorphicSupertype(group.nodes);
-      const spared = spareNamed && !fileDefinesSuper;
+      // A file named by path was asked for as a whole, so it is always spared.
+      const spared = namedPathFiles.has(filePath) || (spareNamed && !fileDefinesSuper);
       const CALLABLE_BODY = new Set(['method', 'function', 'constructor', 'component']);
       const hasSpineNode = group.nodes.some(n => flow.pathNodeIds.has(n.id));
       // On-spine god-file: the flow path runs THROUGH this file, but it also holds
@@ -4479,9 +4486,16 @@ export class ToolHandler {
       // half a method is useless (the agent just Reads the rest for the other half),
       // which is the very fallback explore exists to prevent. A pathological file is
       // bounded by the per-file cluster SELECTION above + the total hard ceiling.
-      if (chosenIndices.size < clusters.length) {
+      // A dropped symbol can still be visible inside a cluster, as a method of a
+      // class rendered whole.
+      const symbolsDropped = (namedFileSymbolsDropped.get(filePath) ?? []).filter((n) =>
+        !clusters.some((c, i) => chosenIndices.has(i) && n.startLine >= c.start && n.startLine <= c.end)).length;
+      if (chosenIndices.size < clusters.length || symbolsDropped > 0) {
         anyFileTrimmed = true;
       }
+      const partialSuffix = symbolsDropped > 0
+        ? ` · ⚠ partial: ${symbolsDropped} more symbols in this file are not shown — spannercg_explore them by name`
+        : '';
 
       // Dedupe + cap the symbols list shown in the per-file header. Some
       // files (Session.swift in Alamofire) produced 3.4KB symbol lists
@@ -4500,7 +4514,7 @@ export class ToolHandler {
       const headerSuffix = omittedCount > 0
         ? `${headerSymbols.join(', ')}, +${omittedCount} more`
         : headerSymbols.join(', ');
-      const fileHeader = fileSectionHeader(filePath, headerSuffix + missingSuffix);
+      const fileHeader = fileSectionHeader(filePath, headerSuffix + partialSuffix + missingSuffix);
 
       // The total cap bounds INCIDENTAL files only. A file that DEFINES a symbol
       // the agent named (or that's on the flow spine) renders even when the
@@ -5597,6 +5611,35 @@ export class ToolHandler {
     );
     const note = `\n\n> **Note:** Aggregated results across ${ranked.length} symbols named "${symbol}": ${locations.join(', ')}`;
     return { nodes: ranked.map(r => r.node), note };
+  }
+
+  /**
+   * Declarations of a Nix option path that no `options.<path>` node carries: a
+   * group declared only through its children (`options.programs.git.enable` for
+   * `programs.git`), or an option nested in a declared parent
+   * (`options.programs.git = { enable = …; }` for `programs.git.enable`).
+   * Looked up directly because exact writes by hosts can fill findAllSymbols'
+   * cap. At most two, from different files.
+   */
+  private async findIndirectNixDeclarations(cg: CodeGraph, token: string, exclude: (p: string) => boolean): Promise<Node[]> {
+    if (!/^[a-z][\w'-]*(?:\.[\w'-]+)+$/.test(token)) return [];
+    const segments = token.replace(/^(?:options|config)\./, '').split('.');
+    if (segments.length < 2) return [];
+    const pick = (nodes: Node[]): Node[] => {
+      const byFile = new Map<string, Node>();
+      for (const n of nodes) {
+        if (n.language === 'nix' && !exclude(n.filePath) && !byFile.has(n.filePath)) byFile.set(n.filePath, n);
+      }
+      return [...byFile.values()].slice(0, 2);
+    };
+    const children = pick(await cg.getNodesByNamePrefix(`options.${segments.join('.')}.`, 50));
+    if (children.length > 0) return children;
+    // Nearest parent first. A lone top-level name (`programs`) is too broad.
+    for (let len = segments.length - 1; len >= 2; len--) {
+      const parents = pick(await cg.getNodesByName(`options.${segments.slice(0, len).join('.')}`));
+      if (parents.length > 0) return parents;
+    }
+    return [];
   }
 
   /**
