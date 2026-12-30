@@ -348,7 +348,7 @@ function matchesNonProductionDir(lowerPath: string): boolean {
  * Exact matches get the largest boost; prefix matches get smaller boosts.
  * Multi-word queries also check individual term matches against the name.
  */
-export function nameMatchBonus(nodeName: string, query: string): number {
+export function nameMatchBonus(nodeName: string, query: string, language?: string): number {
   const nameLower = nodeName.toLowerCase();
 
   // Split query into word-level terms (handles "CacheBuilder build" → ["cache","builder","build"])
@@ -367,28 +367,33 @@ export function nameMatchBonus(nodeName: string, query: string): number {
   // Exact match: query exactly equals the node name
   if (nameLower === queryLower) return 80;
 
+  // Exact match on a query token: "CacheBuilder build" and node name is "build"
+  if (queryTokens.length > 1 && queryTokens.includes(nameLower)) return 60;
+
   // Nix option declaration convention: a dotted query `programs.foo.bar` (or
   // `config.programs.foo.bar`) maps to its declaration hub `options.programs.foo.bar`.
-  if (queryLower.includes('.')) {
-    const bareQuery = queryLower.replace(/^(?:options|config)\./, '');
-    const optPrefix = `options.${bareQuery}`;
-    if (nameLower === optPrefix) return 85;
-    if (queryTokens.length > 1) {
+  // Gated on Nix nodes so ordinary dotted names (e.g. `config.ts` vs `options.ts`)
+  // keep their existing ranking, and full-path aliases apply only to single-token queries.
+  if (language === 'nix') {
+    if (queryTokens.length === 1 && queryLower.includes('.')) {
+      const bareQuery = queryLower.replace(/^(?:options|config)\./, '');
+      if (bareQuery.includes('.')) {
+        const optPrefix = `options.${bareQuery}`;
+        if (nameLower === optPrefix) return 85;
+        if (nameLower.startsWith(`${optPrefix}.`)) {
+          const ratio = bareQuery.length / (nameLower.length - 'options.'.length);
+          return Math.round(10 + 30 * ratio);
+        }
+      }
+    } else if (queryTokens.length > 1) {
       const matchedOptToken = queryTokens.some((t) => {
         if (!t.includes('.')) return false;
         const bareT = t.replace(/^(?:options|config)\./, '');
-        return nameLower === `options.${bareT}`;
+        return bareT.includes('.') && nameLower === `options.${bareT}`;
       });
       if (matchedOptToken) return 55;
     }
-    if (nameLower.startsWith(`${optPrefix}.`)) {
-      const ratio = bareQuery.length / (nameLower.length - 'options.'.length);
-      return Math.round(10 + 30 * ratio);
-    }
   }
-
-  // Exact match on a query token: "CacheBuilder build" and node name is "build"
-  if (queryTokens.length > 1 && queryTokens.includes(nameLower)) return 60;
 
   // Name starts with query — scale by length ratio so "Pod"→"Pod" (exact, handled above)
   // scores much higher than "Pod"→"PodGCControllerOptions" (ratio 0.125).

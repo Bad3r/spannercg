@@ -410,4 +410,28 @@ describe('MCPEngine config.json mtimeMs hot-reload', () => {
     expect(listCalls).toBe(2);
     router.closeAll();
   });
+
+  it('does not issue a second registry fetch when the first listRepos() already refreshed an expired cache', async () => {
+    let listCalls = 0;
+    const router = new RepoRouter(
+      { backend: 'omni', instance: 'default', database: 'codegraph-registry', endpoint: 'localhost:15000' },
+      {
+        resolveFreshnessTtlMs: 0,
+        listRepos: async () => {
+          listCalls++;
+          return [fakeRegistryRow({ graph_database: `cg-v${listCalls}` })];
+        },
+      }
+    );
+    const first = await router.resolve('service-a');
+    expect(first.ok && first.repo.graphDatabase).toBe('cg-v1');
+    expect(listCalls).toBe(1);
+
+    // Backdate listCache beyond LIST_TTL_MS (60s) so the first listRepos() refreshes it.
+    (router as unknown as { listCache: { at: number; repos: RepoInfo[] } }).listCache.at = Date.now() - 120_000;
+    const second = await router.resolve('service-a');
+    expect(second.ok && second.repo.graphDatabase).toBe('cg-v2');
+    expect(listCalls).toBe(2); // single refresh, NOT 3
+    router.closeAll();
+  });
 });

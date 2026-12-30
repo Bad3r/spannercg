@@ -1408,26 +1408,21 @@ export class QueryBuilder {
     // pushing them past the FTS fetch limit before post-hoc scoring can help.
     // Use the max BM25 score as the base so the nameMatchBonus (exact=30 vs
     // prefix=20) actually differentiates them after rescoring.
-    if (results.length > 0 && query) {
+    if (query) {
       const existingIds = new Set(results.map(r => r.node.id));
-      const maxFtsScore = Math.max(...results.map(r => r.score));
-      const terms = query.split(/\s+/).filter(t => t.length >= 2);
-      const exactCandidates: string[] = [];
-      for (const term of terms) {
-        exactCandidates.push(term);
-        if (/^[a-z][\w'-]*(?:\.[\w'-]+)+$/.test(term)) {
-          const bare = term.replace(/^(?:options|config)\./, '');
-          exactCandidates.push(`options.${bare}`, bare);
-        }
-      }
-      for (const term of new Set(exactCandidates)) {
+      const maxFtsScore = results.length > 0 ? Math.max(...results.map(r => r.score)) : 0;
+      const allowNixAlias = !languages || languages.length === 0 || languages.includes('nix');
+      const terms = (text || query).split(/\s+/).filter(t => t.length >= 2);
+      const runExact = (term: string, nixOnly: boolean): void => {
         let sql = 'SELECT * FROM nodes WHERE name = ? COLLATE NOCASE';
         const params: (string | number)[] = [term];
         if (kinds && kinds.length > 0) {
           sql += ` AND kind IN (${kinds.map(() => '?').join(',')})`;
           params.push(...kinds);
         }
-        if (languages && languages.length > 0) {
+        if (nixOnly) {
+          sql += " AND language = 'nix'";
+        } else if (languages && languages.length > 0) {
           sql += ` AND language IN (${languages.map(() => '?').join(',')})`;
           params.push(...languages);
         }
@@ -1439,6 +1434,22 @@ export class QueryBuilder {
             existingIds.add(row.id);
           }
         }
+      };
+      const exactTerms = new Set<string>();
+      const nixAliasTerms = new Set<string>();
+      for (const term of terms) {
+        if (results.length > 0) exactTerms.add(term);
+        if (allowNixAlias && /^[a-z][\w'-]*(?:\.[\w'-]+)+$/.test(term)) {
+          const bare = term.replace(/^(?:options|config)\./, '');
+          if (bare.includes('.')) {
+            nixAliasTerms.add(`options.${bare}`);
+            nixAliasTerms.add(bare);
+          }
+        }
+      }
+      for (const term of exactTerms) runExact(term, false);
+      for (const term of nixAliasTerms) {
+        if (!exactTerms.has(term)) runExact(term, true);
       }
     }
 
@@ -1450,7 +1461,7 @@ export class QueryBuilder {
         score: r.score
           + kindBonus(r.node.kind)
           + scorePathRelevance(r.node.filePath, scoringQuery, this.projectNameTokens)
-          + nameMatchBonus(r.node.name, scoringQuery),
+          + nameMatchBonus(r.node.name, scoringQuery, r.node.language),
       }));
       results.sort((a, b) => b.score - a.score);
       // Trim to requested limit after rescoring

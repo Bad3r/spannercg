@@ -25,6 +25,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { CodeGraph } from '../src';
 import { ToolHandler } from '../src/mcp/tools';
+import { nameMatchBonus } from '../src/search/query-utils';
 
 describe('nix-option-path synthesizer', () => {
   let dir: string;
@@ -455,5 +456,100 @@ describe('nix-option-path synthesizer', () => {
     } finally {
       cg.destroy();
     }
+  });
+
+  it('handles function-valued writes, inline nested bindings, select defaults, and language-gated option bonus', async () => {
+    // Language gate & multi-word guard on nameMatchBonus.
+    expect(nameMatchBonus('options.ts', 'config.ts', 'typescript')).toBe(0);
+    // Multi-word query must not earn the 85-point joined Nix alias bonus (falls back to generic 15 allMatch).
+    expect(nameMatchBonus('options.programs.foobar', 'programs.foo bar', 'nix')).toBe(15);
+    expect(nameMatchBonus('options.programs.foo', 'programs.foo bar', 'nix')).toBe(55);
+    expect(nameMatchBonus('options.programs.foo', 'options.programs.foo enable', 'nix')).toBe(60);
+
+    fs.writeFileSync(
+      path.join(dir, 'opt.nix'),
+      `{ lib, ... }:
+{
+  options.services.foo.transform = lib.mkOption { default = x: x; };
+  options.services.nginx.enable = lib.mkEnableOption "nginx";
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'cfg.nix'),
+      `{ ... }:
+{
+  config.services.foo.transform = x: x;
+  services = { nginx.enable = true; };
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'lib-a.nix'),
+      `_: { flake = { lib.helper = x: x; lib.fallback = x: x; lib.tools.imports = []; }; }
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'mod-a.nix'),
+      `_: {
+  flake.nixosModules.default = {
+    imports = [ { a = 1; } ];
+  };
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'mod-b.nix'),
+      `_: {
+  flake.nixosModules.default = {
+    imports = [ { b = 2; } ];
+  };
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'use.nix'),
+      `{ self, ... }:
+{
+  picked = self.lib.helper or self.lib.fallback;
+  defMod = self.nixosModules.default;
+  libUnrelated = self.lib.tools.unrelated;
+}
+`
+    );
+
+    const cg = await CodeGraph.init(dir, { silent: true });
+    await cg.indexAll();
+    const db = (cg as any).db.db;
+    const optEdges = db
+      .prepare(
+        `SELECT s.name source, s.file_path sf, t.file_path tf,
+                json_extract(e.metadata,'$.optionPath') optionPath
+         FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+         WHERE json_extract(e.metadata,'$.synthesizedBy') = 'nix-option-path'`
+      )
+      .all() as Array<{ source: string; sf: string; tf: string; optionPath: string }>;
+    const flakeEdges = db
+      .prepare(
+        `SELECT s.file_path sf, t.file_path tf,
+                json_extract(e.metadata,'$.flakePath') flakePath
+         FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+         WHERE json_extract(e.metadata,'$.synthesizedBy') = 'nix-flake-module'`
+      )
+      .all() as Array<{ sf: string; tf: string; flakePath: string }>;
+    cg.destroy();
+
+    expect(optEdges.some((e) => e.sf === 'cfg.nix' && e.optionPath === 'services.foo.transform')).toBe(true);
+    expect(optEdges.some((e) => e.sf === 'cfg.nix' && e.optionPath === 'services.nginx.enable')).toBe(true);
+
+    expect(flakeEdges.some((e) => e.sf === 'use.nix' && e.flakePath === 'flake.lib.helper')).toBe(true);
+    expect(flakeEdges.some((e) => e.sf === 'use.nix' && e.flakePath === 'flake.lib.fallback')).toBe(true);
+    expect(flakeEdges.some((e) => e.sf === 'use.nix' && e.flakePath === 'flake.lib.tools')).toBe(false);
+    expect(
+      flakeEdges
+        .filter((e) => e.sf === 'use.nix' && e.flakePath === 'flake.nixosModules.default')
+        .map((e) => e.tf)
+        .sort()
+    ).toEqual(['mod-a.nix', 'mod-b.nix']);
   });
 });

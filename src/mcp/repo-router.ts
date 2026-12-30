@@ -227,12 +227,13 @@ export class RepoRouter {
    *  `sync` or `drop-repo` becomes visible for both open and unopened repos). */
   async resolve(name: string): Promise<RepoResolution> {
     const freshnessTtlMs = this.deps?.resolveFreshnessTtlMs ?? RESOLVE_FRESHNESS_TTL_MS;
-    const hadCache = this.listCache !== null;
-    const cacheAge = this.listCache ? nowMs() - this.listCache.at : Infinity;
+    const cacheBefore = this.listCache;
+    const cacheAge = cacheBefore ? nowMs() - cacheBefore.at : Infinity;
     let res = resolveRepoName(name, await this.listRepos());
-    if (!res.ok && res.reason === 'unknown' && hadCache) {
+    const reusedStaleCache = cacheBefore !== null && this.listCache === cacheBefore;
+    if (!res.ok && res.reason === 'unknown' && reusedStaleCache) {
       res = resolveRepoName(name, await this.listRepos(true));
-    } else if (res.ok && hadCache && cacheAge >= freshnessTtlMs) {
+    } else if (res.ok && reusedStaleCache && cacheAge >= freshnessTtlMs) {
       res = resolveRepoName(name, await this.listRepos(true));
     }
     return res;

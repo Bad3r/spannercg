@@ -503,7 +503,7 @@ export class MemoryMirrorStore implements GraphStore {
           r.score +
           kindBonus(r.node.kind) +
           scorePathRelevance(r.node.filePath, scoringQuery, tokens) +
-          nameMatchBonus(r.node.name, scoringQuery),
+          nameMatchBonus(r.node.name, scoringQuery, r.node.language),
       }));
       results.sort((a, b) => b.score - a.score);
       if (results.length > limit) results = results.slice(0, limit);

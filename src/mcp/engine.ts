@@ -243,8 +243,26 @@ export class MCPEngine {
    * registry just leaves cross-repo off.
    */
   private configureRepoRouter(_root: string, force = false): void {
+    const currentMtime = this.readConfigMtimeMs();
+    if (!force && this.configChecked && currentMtime !== this.configMtimeMs) {
+      // A repeated init without a local project can arrive after config.json
+      // changed; invalidate caches and force router replacement instead of
+      // silently overwriting `configMtimeMs` and masking refreshConfigIfChanged().
+      force = true;
+      clearAttachCaches();
+      this.toolHandler.clearAttachedProjectCache();
+      if (this.cg?.isAttached()) {
+        try {
+          this.cg.close();
+        } catch {
+          /* ignore */
+        }
+        this.cg = null;
+        this.toolHandler.clearDefaultCodeGraph();
+      }
+    }
     this.configChecked = true;
-    this.configMtimeMs = this.readConfigMtimeMs();
+    this.configMtimeMs = currentMtime;
     try {
       const coords = resolveRegistryCoords();
       // Every session that finds no local project lands here again. Reuse the

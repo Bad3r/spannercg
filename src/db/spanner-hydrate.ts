@@ -404,7 +404,7 @@ export async function hydrateScratchFromRemote(opts: {
   // candidates, so that the overlay finds its targets in the scratch.
   const rescipped: string[] = [];
   if (opts.scipIndexPath && inventory.length > 0) {
-    const { createSuffixIndex, decodeScipDocSlice, hashScipDocuments, scipTargetNames } =
+    const { combineScipDocHashes, createSuffixIndex, decodeScipDocSlice, hashScipDocuments, scipTargetNames } =
       await import('../extraction/scip-adapter');
     const onDiskSet = new Set(onDisk);
     const bySuffix = createSuffixIndex(() => onDisk, (p) => queries.findFileBySuffix(p));
@@ -418,7 +418,9 @@ export async function hydrateScratchFromRemote(opts: {
     }
     for (const f of inventory) {
       const docs = docByFile.get(f.path);
-      if (docs && !affectedSet.has(f.path) && docs.some((d) => d.docHash !== f.scipDocHash)) rescipped.push(f.path);
+      if (docs && !affectedSet.has(f.path) && combineScipDocHashes(docs.map((d) => d.docHash)) !== f.scipDocHash) {
+        rescipped.push(f.path);
+      }
     }
     for (const file of [...rescipped, ...parseTargets]) {
       const docs = docByFile.get(file);

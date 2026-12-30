@@ -382,7 +382,15 @@ export interface HashedScipDocument {
   readonly slice: Buffer;
 }
 
-function readExactSlice(file: string, offset: number, length: number): Buffer {
+/** Combine one or more SCIP document hashes into the single per-file stamp
+ *  stored in `files.scip_doc_hash`. Single-document files keep their raw hash
+ *  unchanged; multi-document files combine sorted hashes deterministically. */
+export function combineScipDocHashes(hashes: readonly string[]): string {
+  if (hashes.length === 1) return hashes[0]!;
+  return createHash('sha256').update([...hashes].sort().join('\0')).digest('hex');
+}
+
+function readExactSlice(file: string, offset: number, length: number, expectedHash: string): Buffer {
   const out = Buffer.allocUnsafeSlow(length);
   const fd = fs.openSync(file, 'r');
   try {
@@ -396,6 +404,10 @@ function readExactSlice(file: string, offset: number, length: number): Buffer {
     }
   } finally {
     fs.closeSync(fd);
+  }
+  const actualHash = createHash('sha256').update(out).digest('hex');
+  if (actualHash !== expectedHash) {
+    throw new Error(`SCIP index changed on disk while reading ${file} at ${offset} (expected ${expectedHash}, got ${actualHash})`);
   }
   return out;
 }
@@ -421,7 +433,7 @@ export function hashScipDocuments(scipPath: string | string[]): Map<string, Hash
     out.set(relPath, {
       docHash: meta.docHash,
       get slice(): Buffer {
-        return readExactSlice(meta.file, meta.offset, meta.length);
+        return readExactSlice(meta.file, meta.offset, meta.length, meta.docHash);
       },
     });
   }
@@ -972,11 +984,13 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
   };
 
   const coveredFiles: string[] = [];
-  const docHashByFile = new Map<string, string>();
+  const docHashesByFile = new Map<string, string[]>();
   const mergeDoc = (r: ScipDocBindResult) => {
     if (!r.coveredFile) return; // outside our index (generated sources, excluded)
     coveredFiles.push(r.coveredFile);
-    docHashByFile.set(r.coveredFile, r.docHash);
+    let hashes = docHashesByFile.get(r.coveredFile);
+    if (!hashes) docHashesByFile.set(r.coveredFile, (hashes = []));
+    hashes.push(r.docHash);
     stats.coveredFiles++;
     stats.unmatchedTargets += r.unmatched;
     for (const e of r.edgeEvents) addEdge(e.source, e.target, e.kind, e.line, e.refName);
@@ -1052,9 +1066,9 @@ export async function applyScipOverlay(queries: QueryBuilder, scipPath: string |
       }
       const filePath = consumeTargets[i]!;
       stats.refsConsumed += queries.deleteUnresolvedByFile(filePath);
-      const h = docHashByFile.get(filePath);
-      if (h) {
-        try { queries.setFileScipDocHash(filePath, h); } catch { /* pre-migration schema */ }
+      const hashes = docHashesByFile.get(filePath);
+      if (hashes && hashes.length > 0) {
+        try { queries.setFileScipDocHash(filePath, combineScipDocHashes(hashes)); } catch { /* pre-migration schema */ }
       }
     }
   })();

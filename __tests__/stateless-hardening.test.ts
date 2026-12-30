@@ -469,5 +469,46 @@ describe('PR #65 hardening: stampAggregatesFromRemote', () => {
     });
     await stampMetadata(m4.store, queries, dir, ['big.ts']);
     expect(m4.getDominantCalls()).toBe(1);
+
+    // 5. Runner-up below 20 edges: 30-edge leader vs 5-edge runner-up, edited file has 5 edges? Wait: seed 15-edge file.
+    seedFile(queries, 'mid.ts', 15);
+    const m5 = makeMockStore({
+      initialMeta: {
+        agg_dominant_file: JSON.stringify({ filePath: 'winner.ts', edgeCount: 30, nextEdgeCount: 5 }),
+      },
+      computeDominantFile: async () => ({ filePath: 'winner.ts', edgeCount: 30, nextEdgeCount: 15 }),
+    });
+    await stampMetadata(m5.store, queries, dir, ['mid.ts']);
+    expect(m5.getDominantCalls()).toBe(1);
+  });
+
+  it('invalidates malformed agg_file_order JSON and rejects merged order shorter than remote fileCount', async () => {
+    const { dir, queries } = makeFixture();
+    queries.partialGraph = true;
+    seedFile(queries, 'a.ts');
+
+    const mMalformed = makeMockStore({
+      initialMeta: {
+        agg_file_order: '{not-valid-json',
+        agg_dominant_file: 'null',
+      },
+    });
+    await stampMetadata(mMalformed.store, queries, dir, ['a.ts']);
+    expect(mMalformed.meta.get('agg_file_order')).toBe('null');
+
+    const mTruncated = makeMockStore({
+      initialMeta: {
+        // Remote has 3 files (a, b, c) but prior order omits c.
+        agg_file_order: JSON.stringify(['a.ts', 'b.ts']),
+        agg_dominant_file: 'null',
+      },
+      computeStats: async () => ({
+        nodeCount: 3, edgeCount: 0, fileCount: 3,
+        nodesByKind: {}, edgesByKind: {}, filesByLanguage: {},
+        dbSizeBytes: 0, walSizeBytes: 0, lastUpdated: 1,
+      }),
+    });
+    await stampMetadata(mTruncated.store, queries, dir, ['a.ts']);
+    expect(mTruncated.meta.get('agg_file_order')).toBe('null');
   });
 });

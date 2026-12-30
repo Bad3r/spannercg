@@ -1068,7 +1068,7 @@ export class SpannerStore implements GraphStore {
           r.score +
           kindBonus(r.node.kind) +
           scorePathRelevance(r.node.filePath, scoringQuery, this.projectNameTokens) +
-          nameMatchBonus(r.node.name, scoringQuery),
+          nameMatchBonus(r.node.name, scoringQuery, r.node.language),
       }));
       results.sort((a, b) => b.score - a.score);
       if (results.length > limit) results = results.slice(0, limit);
@@ -1317,7 +1317,7 @@ export class SpannerStore implements GraphStore {
             r.score +
             kindBonus(r.node.kind) +
             scorePathRelevance(r.node.filePath, qy, this.projectNameTokens) +
-            nameMatchBonus(r.node.name, qy),
+            nameMatchBonus(r.node.name, qy, r.node.language),
         }));
         results.sort((a, b) => b.score - a.score);
         if (results.length > limit) results = results.slice(0, limit);

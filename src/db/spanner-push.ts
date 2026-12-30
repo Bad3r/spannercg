@@ -595,8 +595,11 @@ async function stampAggregatesFromRemote(
   changedFiles: string[] | undefined
 ): Promise<void> {
   if (changedFiles?.length === 0) return; // the remote values still hold
+  let remoteFileCount: number | null = null;
   try {
-    await store.setMetadata('agg_graph_stats', JSON.stringify(await store.computeStats()));
+    const stats = await store.computeStats();
+    remoteFileCount = stats.fileCount;
+    await store.setMetadata('agg_graph_stats', JSON.stringify(stats));
   } catch {
     // Invalidate any stale snapshot so readers fall back to live computeStats().
     try { await store.setMetadata('agg_graph_stats', ''); } catch { /* advisory */ }
@@ -608,7 +611,14 @@ async function stampAggregatesFromRemote(
   const changed = new Set(changedFiles);
   try {
     const raw = await store.getMetadata('agg_file_order');
-    const previous = raw ? (JSON.parse(raw) as unknown) : null;
+    let previous: unknown = null;
+    if (raw) {
+      try {
+        previous = JSON.parse(raw) as unknown;
+      } catch {
+        previous = null; // malformed JSON -> invalidate by writing null below
+      }
+    }
     let validPrevious: string[] | null = null;
     if (local !== null && changedFiles !== undefined && Array.isArray(previous) && previous.length > 0) {
       const prevSet = new Set<string>();
@@ -631,10 +641,14 @@ async function stampAggregatesFromRemote(
       if (ok) validPrevious = previous as string[];
     }
     // Re-indexed files move to the end, as they do in a full local graph.
-    // Without a complete, valid previous order, null makes the reader fall back.
-    const order = validPrevious && local !== null
+    // Without a complete, valid previous order matching the remote file count,
+    // null makes the reader fall back instead of publishing a truncated order.
+    let order: string[] | null = validPrevious && local !== null
       ? [...validPrevious.filter((f) => !changed.has(f)), ...[...local].filter((f) => changed.has(f))]
       : null;
+    if (order !== null && remoteFileCount !== null && order.length !== remoteFileCount) {
+      order = null;
+    }
     await store.setMetadata('agg_file_order', JSON.stringify(order));
   } catch { /* advisory */ }
   try {
@@ -667,9 +681,9 @@ async function stampAggregatesFromRemote(
           if (previous === null) {
             needsRecompute = changedMax >= 20;
           } else {
-            needsRecompute =
-              changedMax >= 20 &&
-              (changedMax > previous.nextEdgeCount || previous.nextEdgeCount === 0);
+            // Do not gate on >= 20: runner-up edgeCount may be < 20, affecting
+            // the 3x dominance ratio in context selection.
+            needsRecompute = changedMax > previous.nextEdgeCount;
           }
         }
       }

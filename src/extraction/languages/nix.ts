@@ -179,6 +179,14 @@ function emitFileImport(ctx: ExtractorContext, importPath: string, anchorNode: S
   }
 }
 
+const bindingOwnerStacks = new WeakMap<ExtractorContext, string[]>();
+
+function getBindingOwnerId(ctx: ExtractorContext): string | undefined {
+  const stack = bindingOwnerStacks.get(ctx);
+  if (stack && stack.length > 0) return stack[stack.length - 1];
+  return ctx.nodeStack[ctx.nodeStack.length - 1];
+}
+
 export const nixExtractor: LanguageExtractor = {
   functionTypes: [],
   classTypes: [],
@@ -221,7 +229,7 @@ export const nixExtractor: LanguageExtractor = {
         }
       } else {
         const initValue = getNodeText(valueNode, source).slice(0, 100);
-        ctx.createNode('variable', name, node, {
+        const varNode = ctx.createNode('variable', name, node, {
           signature: initValue ? `= ${initValue}${initValue.length >= 100 ? '...' : ''}` : undefined,
           isExported: isReturnedAttrsetMember(node),
         });
@@ -242,7 +250,18 @@ export const nixExtractor: LanguageExtractor = {
           }
         }
 
-        ctx.visitNode(valueNode);
+        if (varNode) {
+          let stack = bindingOwnerStacks.get(ctx);
+          if (!stack) bindingOwnerStacks.set(ctx, (stack = []));
+          stack.push(varNode.id);
+          try {
+            ctx.visitNode(valueNode);
+          } finally {
+            stack.pop();
+          }
+        } else {
+          ctx.visitNode(valueNode);
+        }
       }
 
       return true;
@@ -328,19 +347,29 @@ export const nixExtractor: LanguageExtractor = {
     }
 
     if (node.type === 'select_expression') {
-      // Only handle the outermost select_expression so chained `a.b.c` emits once.
-      if (node.parent?.type !== 'select_expression' && ctx.nodeStack.length > 0) {
-        const text = getNodeText(node, source).trim();
-        const m = /^(?:(?:config\.)?flake|self)\.((?:nixosModules|homeManagerModules|darwinModules|flakeModules|lib)(?:\.[A-Za-z0-9_'-]+)+)$/.exec(text);
-        const fromNodeId = ctx.nodeStack[ctx.nodeStack.length - 1];
-        if (m && fromNodeId) {
-          ctx.addUnresolvedReference({
-            fromNodeId,
-            referenceName: `flake.${m[1]}`,
-            referenceKind: 'references',
-            line: node.startPosition.row + 1,
-            column: node.startPosition.column,
-          });
+      const parentDefault =
+        node.parent?.type === 'select_expression'
+          ? node.parent.childForFieldName('default')
+          : null;
+      const isHead =
+        node.parent?.type !== 'select_expression' ||
+        (parentDefault !== null && parentDefault.equals(node));
+      if (isHead) {
+        const exprNode = node.childForFieldName('expression');
+        const attrpathNode = node.childForFieldName('attrpath');
+        const fromNodeId = getBindingOwnerId(ctx);
+        if (exprNode && attrpathNode && fromNodeId) {
+          const text = `${getNodeText(exprNode, source).trim()}.${getNodeText(attrpathNode, source).trim()}`;
+          const m = /^(?:(?:config\.)?flake|self)\.((?:nixosModules|homeManagerModules|darwinModules|flakeModules|lib)(?:\.[A-Za-z0-9_'-]+)+)$/.exec(text);
+          if (m) {
+            ctx.addUnresolvedReference({
+              fromNodeId,
+              referenceName: `flake.${m[1]}`,
+              referenceKind: 'references',
+              line: node.startPosition.row + 1,
+              column: node.startPosition.column,
+            });
+          }
         }
       }
       for (const child of node.namedChildren) {

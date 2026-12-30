@@ -909,9 +909,25 @@ function spannerOutageGuidance(err: { message: string; grpcCode?: number }): str
   );
 }
 
+const QUERY_FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$/i;
+const QUERY_TOKEN_RE = /^(?:[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*|[A-Za-z_$][\w$]*(?:-[\w$]+)*(?:\.[A-Za-z0-9_$][\w$]*(?:-[\w$]+)*)+)$/;
+
+/** Extract deduplicated identifier / dotted-path tokens (incl. hyphenated Nix
+ *  option/flake paths) from a free-form query. */
+function extractQueryTokens(query: string): string[] {
+  return [...new Set(
+    query.split(/[\s,()[\]]+/)
+      .map((t) => t.replace(QUERY_FILE_EXT, '').trim())
+      .filter((t) => t.length >= 3 && QUERY_TOKEN_RE.test(t))
+  )].slice(0, 16);
+}
+
 export class ToolHandler {
   // Cache of opened SpannerCG instances for cross-project queries
   private projectCache: Map<string, CodeGraph> = new Map();
+  // Incremented whenever attached cache entries are evicted so an in-flight
+  // openForQueries() cannot re-insert a stale backend handle afterwards.
+  private projectCacheGen = 0;
   // The directory the server last searched for a default project. Surfaced in
   // the "not initialized" error so users can see why detection missed.
   private defaultProjectHint: string | null = null;
@@ -1240,22 +1256,36 @@ export class ToolHandler {
     const cached = this.projectCache.get(resolvedRoot);
     if (cached) return this.freshen(cached);
 
-    let cg;
-    try {
-      cg = await loadCodeGraph().openForQueries(resolvedRoot);
-    } catch (err) {
-      // Engineer-attach resolution failures (repo not onboarded, registry
-      // unreachable) are EXPECTED states — success-shaped guidance, never a
-      // malfunction (the NotIndexedError abandonment doctrine).
-      // name-match too: the lazy CodeGraph require can load a second copy of
-      // the resolver module (test transforms), which breaks instanceof.
-      if (err instanceof AttachResolutionError || (err instanceof Error && err.name === 'AttachResolutionError')) {
-        throw new NotIndexedError(err.message);
+    let cg: CodeGraph | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const gen = this.projectCacheGen;
+      try {
+        cg = await loadCodeGraph().openForQueries(resolvedRoot);
+      } catch (err) {
+        // Engineer-attach resolution failures (repo not onboarded, registry
+        // unreachable) are EXPECTED states — success-shaped guidance, never a
+        // malfunction (the NotIndexedError abandonment doctrine).
+        // name-match too: the lazy CodeGraph require can load a second copy of
+        // the resolver module (test transforms), which breaks instanceof.
+        if (err instanceof AttachResolutionError || (err instanceof Error && err.name === 'AttachResolutionError')) {
+          throw new NotIndexedError(err.message);
+        }
+        throw err;
       }
-      throw err;
+      if (cg.isAttached() && this.projectCacheGen !== gen) {
+        // Config changed while opening; discard this stale handle and retry once.
+        try { cg.close(); } catch { /* ignore */ }
+        cg = undefined;
+        const fresh = this.projectCache.get(resolvedRoot);
+        if (fresh) return this.freshen(fresh);
+        continue;
+      }
+      this.projectCache.set(resolvedRoot, cg);
+      return cg;
     }
-    this.projectCache.set(resolvedRoot, cg);
-    return cg;
+    throw new NotIndexedError(
+      `Configuration changed while opening ${resolvedRoot}. Please retry the request.`
+    );
   }
 
   /** Give the handler a cross-repo router (E3 / task #54). Called by the engine
@@ -1370,6 +1400,7 @@ export class ToolHandler {
    * SQLite handles stay cached.
    */
   clearAttachedProjectCache(): void {
+    this.projectCacheGen++;
     for (const [root, cg] of [...this.projectCache.entries()]) {
       if (!cg.isAttached()) continue;
       this.projectCache.delete(root);
@@ -1390,6 +1421,7 @@ export class ToolHandler {
    * Close all cached project connections
    */
   closeAll(): void {
+    this.projectCacheGen++;
     for (const cg of this.projectCache.values()) {
       cg.close();
     }
@@ -2270,12 +2302,7 @@ export class ToolHandler {
       // names (Class.method / Class::method) — the agent's most precise input,
       // resolved exactly by findAllSymbols. (The old strip mangled Class.method
       // into Class, throwing the method away.)
-      const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$/i;
-      const tokens = [...new Set(
-        query.split(/[\s,()[\]]+/)
-          .map((t) => t.replace(FILE_EXT, '').trim())
-          .filter((t) => t.length >= 3 && /^(?:[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*|[A-Za-z_$][\w$]*(?:-[\w$]+)*(?:\.[A-Za-z0-9_$][\w$]*(?:-[\w$]+)*)+)$/.test(t))
-      )].slice(0, 16);
+      const tokens = extractQueryTokens(query);
       if (tokens.length < 2) return EMPTY;
       // Pool of name SEGMENTS (Class + method from every token) used to
       // disambiguate an ambiguous SIMPLE name: keep a candidate only if its
@@ -3211,16 +3238,11 @@ export class ToolHandler {
     // overloads (the query also named the type) all earn it. (#1064)
     const tierSeedIds = new Set<string>();
     {
-      const FILE_EXT = /\.(?:java|kt|kts|ts|tsx|js|jsx|mjs|cjs|cs|py|go|rb|php|swift|rs|cpp|cc|cxx|c|h|hpp|scala|lua|dart|vue|svelte|astro|erl|hrl)$/i;
       const CALLABLE = new Set(['method', 'function', 'component', 'constructor']);
       const isTestPath = (p: string) => /(^|\/)(tests?|specs?|__tests__|testdata|mocks?|fixtures?)\//i.test(p) || /\.(test|spec)\.[a-z]+$/i.test(p);
       const bodyLines = (n: Node) => Math.max(0, (n.endLine ?? n.startLine) - n.startLine);
       const callerCount = async (n: Node) => { try { return (await cg.getCallers(n.id)).length; } catch { return 0; } };
-      const tokens = [...new Set(
-        query.split(/[\s,()[\]]+/)
-          .map((t) => t.replace(FILE_EXT, '').trim())
-          .filter((t) => t.length >= 3 && /^(?:[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*|[A-Za-z_$][\w$]*(?:-[\w$]+)*(?:\.[A-Za-z0-9_$][\w$]*(?:-[\w$]+)*)+)$/.test(t))
-      )].slice(0, 16);
+      const tokens = extractQueryTokens(query);
       // PascalCase tokens in the query are type/file disambiguators — when the
       // agent writes "DataRequest task validate", the `task`/`validate` it wants
       // are DataRequest's, NOT the same-named overloads in Validation.swift /
@@ -5443,18 +5465,31 @@ export class ToolHandler {
     // fall straight through.
     if (/^[a-z][\w'-]*(?:\.[\w'-]+)+$/.test(symbol)) {
       const bare = symbol.replace(/^(?:options|config)\./, '');
-      const optionHits = [
-        ...(await cg.getNodesByName(`options.${bare}`)),
-        ...(await cg.getNodesByNamePrefix(`options.${bare}.`, 6)),
-        ...(await cg.getNodesByName(bare)),
-        ...(await cg.getNodesByNamePrefix(`${bare}.`, 12)),
-        ...(await cg.getNodesByName(`config.${bare}`)),
-        ...(await cg.getNodesByNamePrefix(`config.${bare}.`, 6)),
-      ].filter((n) => n.language === 'nix');
-      if (optionHits.length > 0) {
-        const seen = new Set<string>();
-        const nodes = optionHits.filter((n) => !seen.has(n.id) && !!seen.add(n.id)).slice(0, 10);
-        return { nodes, note: '' };
+      if (bare.includes('.')) {
+        const [optExact, symExact, bareExact, cfgExact, optPref, barePref, cfgPref] = await Promise.all([
+          cg.getNodesByName(`options.${bare}`),
+          cg.getNodesByName(symbol),
+          cg.getNodesByName(bare),
+          cg.getNodesByName(`config.${bare}`),
+          cg.getNodesByNamePrefix(`options.${bare}.`, 6),
+          cg.getNodesByNamePrefix(`${bare}.`, 12),
+          cg.getNodesByNamePrefix(`config.${bare}.`, 6),
+        ]);
+        // Exact matches precede descendant prefix scans so requested nodes are never truncated out.
+        const optionHits = [
+          ...optExact,
+          ...symExact,
+          ...bareExact,
+          ...cfgExact,
+          ...optPref,
+          ...barePref,
+          ...cfgPref,
+        ].filter((n) => n.language === 'nix');
+        if (optionHits.length > 0) {
+          const seen = new Set<string>();
+          const nodes = optionHits.filter((n) => !seen.has(n.id) && !!seen.add(n.id)).slice(0, 10);
+          return { nodes, note: '' };
+        }
       }
     }
     let results = await cg.searchNodes(symbol, { limit: 50 });
