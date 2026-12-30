@@ -375,21 +375,55 @@ export function loadScipDocuments(
   return docs;
 }
 
+/** A hashed SCIP document entry whose raw bytes are loaded on demand from its
+ *  exact byte range, avoiding retaining full `.scip` file buffers in memory. */
+export interface HashedScipDocument {
+  docHash: string;
+  readonly slice: Buffer;
+}
+
+function readExactSlice(file: string, offset: number, length: number): Buffer {
+  const out = Buffer.allocUnsafeSlow(length);
+  const fd = fs.openSync(file, 'r');
+  try {
+    let filled = 0;
+    while (filled < length) {
+      const read = fs.readSync(fd, out, filled, length - filled, offset + filled);
+      if (read <= 0) {
+        throw new Error(`Unexpected EOF reading SCIP document slice from ${file} at ${offset} (${filled}/${length})`);
+      }
+      filled += read;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return out;
+}
+
 /**
  * Every document of the corpus by relative_path, hashed but not decoded. The
  * same document wins as in loadScipDocuments (the later input), and docHash is
  * the same value, so a caller can tell which files' documents changed for the
- * price of hashing. Decode a `slice` with decodeScipDocSlice.
+ * price of hashing. Access `slice` to read that document's exact bytes on
+ * demand and decode with decodeScipDocSlice.
  */
-export function hashScipDocuments(scipPath: string | string[]): Map<string, { docHash: string; slice: Buffer }> {
-  const slices = new Map<string, Buffer>();
+export function hashScipDocuments(scipPath: string | string[]): Map<string, HashedScipDocument> {
+  const winners = new Map<string, { file: string; offset: number; length: number; docHash: string }>();
   for (const f of collectScipFiles(scipPath)) {
     const buf = fs.readFileSync(f);
-    for (const b of indexScipBoundaries(f, buf)) slices.set(b.relPath, buf.subarray(b.offset, b.offset + b.length));
+    for (const b of indexScipBoundaries(f, buf)) {
+      const docHash = createHash('sha256').update(buf.subarray(b.offset, b.offset + b.length)).digest('hex');
+      winners.set(b.relPath, { file: f, offset: b.offset, length: b.length, docHash });
+    }
   }
-  const out = new Map<string, { docHash: string; slice: Buffer }>();
-  for (const [relPath, slice] of slices) {
-    out.set(relPath, { docHash: createHash('sha256').update(slice).digest('hex'), slice });
+  const out = new Map<string, HashedScipDocument>();
+  for (const [relPath, meta] of winners) {
+    out.set(relPath, {
+      docHash: meta.docHash,
+      get slice(): Buffer {
+        return readExactSlice(meta.file, meta.offset, meta.length);
+      },
+    });
   }
   return out;
 }
@@ -737,17 +771,20 @@ export function bindScipDoc(doc: ScipDocument, ctx: ScipBindCtx): ScipDocBindRes
  */
 export function scipTargetNames(doc: ScipDocument): Set<string> {
   const names = new Set<string>();
-  const add = (symbol: string | null): void => {
+  const add = (symbol: string | null, rewriteInit: boolean): void => {
     const parsed = symbol ? parseSymbolName(symbol) : null;
     if (!parsed) return;
-    if (parsed.shape === 'method' && parsed.name === '<init>') add(ownerTypeSymbol(symbol!));
-    else names.add(parsed.name);
+    if (rewriteInit && parsed.shape === 'method' && parsed.name === '<init>') {
+      add(ownerTypeSymbol(symbol!), false);
+    } else {
+      names.add(parsed.name);
+    }
   };
   for (const occ of doc.occurrences) {
-    if ((occ.roles & 1) === 0 && occ.line >= 0) add(occ.symbol);
+    if ((occ.roles & 1) === 0 && occ.line >= 0) add(occ.symbol, true);
   }
   for (const sym of doc.symbols) {
-    for (const rel of sym.relationships) if (rel.isImplementation) add(rel.symbol);
+    for (const rel of sym.relationships) if (rel.isImplementation) add(rel.symbol, false);
   }
   return names;
 }

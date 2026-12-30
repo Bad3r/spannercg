@@ -187,10 +187,8 @@ async function pullWholeFiles(opts: {
     edgeCount += edges.length;
     for (const row of refs as unknown as FailedRefRow[]) {
       if (!opts.keepRef(row)) continue;
-      try {
-        queries.insertFailedRefRow(row);
-        refCount++;
-      } catch { /* shape drift — retry is best-effort */ }
+      queries.insertFailedRefRow(row);
+      refCount++;
     }
   }
   return { edges: edgeCount, refs: refCount };
@@ -410,18 +408,24 @@ export async function hydrateScratchFromRemote(opts: {
       await import('../extraction/scip-adapter');
     const onDiskSet = new Set(onDisk);
     const bySuffix = createSuffixIndex(() => onDisk, (p) => queries.findFileBySuffix(p));
-    const docByFile = new Map<string, { docHash: string; slice: Buffer }>();
+    const docByFile = new Map<string, Array<{ docHash: string; readonly slice: Buffer }>>();
     for (const [relPath, doc] of [...hashScipDocuments(opts.scipIndexPath)].sort(([a], [b]) => (a < b ? -1 : 1))) {
       const file = onDiskSet.has(relPath) ? relPath : bySuffix(relPath);
-      if (file) docByFile.set(file, doc);
+      if (!file) continue;
+      let list = docByFile.get(file);
+      if (!list) docByFile.set(file, (list = []));
+      list.push(doc);
     }
     for (const f of inventory) {
-      const doc = docByFile.get(f.path);
-      if (doc && !affectedSet.has(f.path) && doc.docHash !== f.scipDocHash) rescipped.push(f.path);
+      const docs = docByFile.get(f.path);
+      if (docs && !affectedSet.has(f.path) && docs.some((d) => d.docHash !== f.scipDocHash)) rescipped.push(f.path);
     }
     for (const file of [...rescipped, ...parseTargets]) {
-      const doc = docByFile.get(file);
-      if (doc) for (const name of scipTargetNames(decodeScipDocSlice(doc.slice))) referenced.add(name);
+      const docs = docByFile.get(file);
+      if (!docs) continue;
+      for (const doc of docs) {
+        for (const name of scipTargetNames(decodeScipDocSlice(doc.slice))) referenced.add(name);
+      }
     }
   }
   const rescippedSet = new Set(rescipped);
@@ -471,7 +475,9 @@ export async function hydrateScratchFromRemote(opts: {
   if (pOldNodes) await pOldNodes;
   if (pSrcNodes) await pSrcNodes;
   if (pIncoming) {
-    const incoming = await pIncoming; // endpoints: oldNodes (targets) + srcNodes (sources) — both settled
+    const incoming = (await pIncoming).filter(
+      (e) => !(e.provenance === 'scip' && rescippedSet.has(e.sourceFilePath))
+    ); // endpoints: oldNodes (targets) + srcNodes (sources) — both settled
     queries.insertEdges(incoming.map(({ targetName: _n, targetKind: _k, sourceFilePath: _f, ...e }) => e));
     pulledEdges += incoming.length;
   }
@@ -600,7 +606,7 @@ export async function hydrateDirtyFilesForPush(opts: {
   const stale = new Set(deleted.map((d) => `${d.source}|${d.target}|${d.kind}|${d.line ?? ''}|${d.col ?? ''}`));
   const retried = new Set(hydrated.retryNames);
   await pullWholeFiles({
-    queries, store, files, replaced, chunkSize: CHUNK,
+    queries, store, files, replaced: new Set([...replaced, ...whole]), chunkSize: CHUNK,
     read: async (_name, keys, fn) =>
       (await Promise.all(chunk(keys, CHUNK).map((c) => sem.run(() => fn(c))))).flat(),
     insertNodes: (nodes) => {

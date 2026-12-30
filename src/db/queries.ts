@@ -974,6 +974,35 @@ export class QueryBuilder {
     };
   }
 
+  /**
+   * Highest in-file edge count among the given non-low-value files in the
+   * local graph. Used by stateless aggregate stamping to decide whether an
+   * edited/added file can change `agg_dominant_file` without a full remote scan.
+   */
+  getMaxInFileEdgeCount(filePaths: readonly string[]): number {
+    if (filePaths.length === 0) return 0;
+    const CHUNK = 500;
+    let max = 0;
+    for (let i = 0; i < filePaths.length; i += CHUNK) {
+      const batch = filePaths.slice(i, i + CHUNK);
+      const placeholders = batch.map(() => '?').join(',');
+      const rows = this.db.prepare(
+        `SELECT n.file_path AS file_path, COUNT(*) AS edge_count
+         FROM edges e
+         JOIN nodes n ON e.source = n.id
+         JOIN nodes m ON e.target = m.id
+         WHERE n.file_path = m.file_path AND n.file_path IN (${placeholders})
+         GROUP BY n.file_path`
+      ).all(...batch) as Array<{ file_path: string; edge_count: number }>;
+      for (const r of rows) {
+        if (!isLowValueFile(r.file_path) && r.edge_count > max) {
+          max = r.edge_count;
+        }
+      }
+    }
+    return max;
+  }
+
   // ==========================================================================
   // Incrementally-maintained per-file in-file edge counts (file_edge_stats).
   //

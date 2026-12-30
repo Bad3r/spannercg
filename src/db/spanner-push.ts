@@ -597,26 +597,89 @@ async function stampAggregatesFromRemote(
   if (changedFiles?.length === 0) return; // the remote values still hold
   try {
     await store.setMetadata('agg_graph_stats', JSON.stringify(await store.computeStats()));
-  } catch { /* advisory */ }
-  const local = new Set(queries.getFileOrderByRowid());
+  } catch {
+    // Invalidate any stale snapshot so readers fall back to live computeStats().
+    try { await store.setMetadata('agg_graph_stats', ''); } catch { /* advisory */ }
+  }
+  let local: Set<string> | null = null;
+  try {
+    local = new Set(queries.getFileOrderByRowid());
+  } catch { /* advisory — fall through to invalidate order / recompute dominant */ }
   const changed = new Set(changedFiles);
   try {
     const raw = await store.getMetadata('agg_file_order');
-    const previous = raw ? (JSON.parse(raw) as string[] | null) : null;
+    const previous = raw ? (JSON.parse(raw) as unknown) : null;
+    let validPrevious: string[] | null = null;
+    if (local !== null && changedFiles !== undefined && Array.isArray(previous) && previous.length > 0) {
+      const prevSet = new Set<string>();
+      let ok = true;
+      for (const entry of previous) {
+        if (typeof entry !== 'string' || prevSet.has(entry)) {
+          ok = false;
+          break;
+        }
+        prevSet.add(entry);
+      }
+      if (ok) {
+        for (const f of local) {
+          if (!changed.has(f) && !prevSet.has(f)) {
+            ok = false;
+            break;
+          }
+        }
+      }
+      if (ok) validPrevious = previous as string[];
+    }
     // Re-indexed files move to the end, as they do in a full local graph.
-    // Without a usable previous order, null makes the reader fall back.
-    const order = changedFiles && previous?.length
-      ? [...previous.filter((f) => !changed.has(f)), ...[...local].filter((f) => changed.has(f))]
+    // Without a complete, valid previous order, null makes the reader fall back.
+    const order = validPrevious && local !== null
+      ? [...validPrevious.filter((f) => !changed.has(f)), ...[...local].filter((f) => changed.has(f))]
       : null;
     await store.setMetadata('agg_file_order', JSON.stringify(order));
   } catch { /* advisory */ }
   try {
     const raw = await store.getMetadata('agg_dominant_file');
-    const previous = raw ? (JSON.parse(raw) as { filePath: string } | null) : null;
-    if (previous && changed.has(previous.filePath) && !local.has(previous.filePath)) {
+    let needsRecompute = changedFiles === undefined || local === null || raw === null || raw === '';
+    if (!needsRecompute) {
+      let previous: { filePath: string; edgeCount: number; nextEdgeCount: number } | null = null;
+      try {
+        const parsed = JSON.parse(raw!) as unknown;
+        if (parsed === null) {
+          previous = null;
+        } else if (
+          typeof parsed === 'object' &&
+          typeof (parsed as { filePath?: unknown }).filePath === 'string' &&
+          typeof (parsed as { edgeCount?: unknown }).edgeCount === 'number' &&
+          typeof (parsed as { nextEdgeCount?: unknown }).nextEdgeCount === 'number'
+        ) {
+          previous = parsed as { filePath: string; edgeCount: number; nextEdgeCount: number };
+        } else {
+          needsRecompute = true;
+        }
+      } catch {
+        needsRecompute = true;
+      }
+      if (!needsRecompute) {
+        if (previous !== null && changed.has(previous.filePath)) {
+          needsRecompute = true;
+        } else {
+          const changedMax = queries.getMaxInFileEdgeCount(changedFiles!);
+          if (previous === null) {
+            needsRecompute = changedMax >= 20;
+          } else {
+            needsRecompute =
+              changedMax >= 20 &&
+              (changedMax > previous.nextEdgeCount || previous.nextEdgeCount === 0);
+          }
+        }
+      }
+    }
+    if (needsRecompute) {
       await store.setMetadata('agg_dominant_file', JSON.stringify(await store.computeDominantFile()));
     }
-  } catch { /* advisory */ }
+  } catch {
+    try { await store.setMetadata('agg_dominant_file', ''); } catch { /* advisory */ }
+  }
 }
 
 /** Restore cross-file edges INTO the changed files from UNCHANGED files

@@ -263,9 +263,25 @@ describe('reads a stateless sync makes before the overlay', () => {
     const loaded = loadScipDocuments([stale, fresh]);
     expect([...hashed.keys()].sort()).toEqual(loaded.map((d) => d.relativePath));
     for (const d of loaded) {
-      expect(hashed.get(d.relativePath)!.docHash).toBe(d.docHash);
-      expect(decodeScipDocSlice(hashed.get(d.relativePath)!.slice)).toEqual(d);
+      const entry = hashed.get(d.relativePath)!;
+      expect(entry.docHash).toBe(d.docHash);
+      const slice = entry.slice;
+      expect(slice.buffer.byteLength).toBe(slice.byteLength);
+      expect(slice.buffer.byteLength).toBeLessThan(fs.statSync(stale).size);
+      expect(decodeScipDocSlice(slice)).toEqual(d);
     }
+  });
+
+  it('rewrites <init> to its owner type for occurrences only, not relationships', () => {
+    const dir = createTempDir();
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const p = path.join(dir, 'init-rel.scip');
+    fs.writeFileSync(p, index([document('a.ts', [
+      occurrence(0, 0, 1, 'x b/OccCtor#`<init>`().'),
+      symbolInfo('x a/Sub#`<init>`().', [relationship('x b/RelCtor#`<init>`().', true)]),
+    ])]));
+    const [doc] = loadScipDocuments(p);
+    expect([...scipTargetNames(doc!)].sort()).toEqual(['<init>', 'OccCtor']);
   });
 
   it('names every target the overlay looks up, and nothing the file defines itself', () => {
