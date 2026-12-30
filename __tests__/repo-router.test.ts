@@ -549,4 +549,126 @@ describe('MCPEngine config.json mtimeMs hot-reload', () => {
       fs.rmSync(repoDir, { recursive: true, force: true });
     }
   });
+
+  it('discards a stale cold-start attached handle when config.json mtime changes before configChecked is set', async () => {
+    const tmpXdg = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eng-cold-'));
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eng-cold-repo-'));
+    const savedXdg = process.env.XDG_CONFIG_HOME;
+    const savedAppData = process.env.APPDATA;
+    const engine = new MCPEngine({ watch: false });
+    try {
+      process.env.XDG_CONFIG_HOME = tmpXdg;
+      process.env.APPDATA = tmpXdg;
+      writeConnectionProfile(
+        { backend: 'omni', endpoint: '127.0.0.1:15000', project: 'default', instance: 'default' },
+        { registryDatabase: 'codegraph-registry' }
+      );
+      fs.writeFileSync(path.join(repoDir, 'spannercg.json'), JSON.stringify({ repoId: 'acme/service-a' }));
+      __clearAttachCachesForTests();
+      // Deliberately do NOT call configureRepoRouter() first so configChecked === false.
+
+      let oldClosed = 0;
+      let newClosed = 0;
+      let call = 0;
+      const oldCg = { isAttached: () => true, close: () => { oldClosed++; }, getProjectRoot: () => repoDir } as unknown as CodeGraph;
+      const newCg = { isAttached: () => true, close: () => { newClosed++; }, getProjectRoot: () => repoDir } as unknown as CodeGraph;
+
+      let releaseOld!: () => void;
+      __setLoadCodeGraphForTests({
+        openForQueries: async () => {
+          call++;
+          if (call === 1) {
+            await new Promise<void>((r) => { releaseOld = r; });
+            return oldCg;
+          }
+          return newCg;
+        },
+      } as unknown as typeof CodeGraph);
+
+      const initPromise = engine.retryInitialize(repoDir);
+      await new Promise((r) => setTimeout(r, 10));
+
+      const cfgFile = globalConfigPath();
+      const future = new Date(Date.now() + 5000);
+      fs.utimesSync(cfgFile, future, future);
+      releaseOld();
+
+      await initPromise;
+      expect(call).toBe(2);
+      expect(oldClosed).toBe(1);
+      expect(newClosed).toBe(0);
+      expect((engine as unknown as { cg: CodeGraph | null }).cg).toBe(newCg);
+    } finally {
+      __setLoadCodeGraphForTests(null);
+      engine.stop();
+      if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedXdg;
+      if (savedAppData === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = savedAppData;
+      __clearAttachCachesForTests();
+      fs.rmSync(tmpXdg, { recursive: true, force: true });
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the first bound default graph and closes the redundant handle on concurrent retryInitialize', async () => {
+    const tmpXdg = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eng-race-'));
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eng-race-repo-'));
+    const savedXdg = process.env.XDG_CONFIG_HOME;
+    const savedAppData = process.env.APPDATA;
+    const engine = new MCPEngine({ watch: false });
+    try {
+      process.env.XDG_CONFIG_HOME = tmpXdg;
+      process.env.APPDATA = tmpXdg;
+      writeConnectionProfile(
+        { backend: 'omni', endpoint: '127.0.0.1:15000', project: 'default', instance: 'default' },
+        { registryDatabase: 'codegraph-registry' }
+      );
+      fs.writeFileSync(path.join(repoDir, 'spannercg.json'), JSON.stringify({ repoId: 'acme/service-a' }));
+      __clearAttachCachesForTests();
+
+      let firstClosed = 0;
+      let secondClosed = 0;
+      let call = 0;
+      const firstCg = { isAttached: () => true, close: () => { firstClosed++; }, getProjectRoot: () => repoDir } as unknown as CodeGraph;
+      const secondCg = { isAttached: () => true, close: () => { secondClosed++; }, getProjectRoot: () => repoDir } as unknown as CodeGraph;
+
+      let releaseFirst!: () => void;
+      let releaseSecond!: () => void;
+      __setLoadCodeGraphForTests({
+        openForQueries: async () => {
+          call++;
+          if (call === 1) {
+            await new Promise<void>((r) => { releaseFirst = r; });
+            return firstCg;
+          }
+          await new Promise<void>((r) => { releaseSecond = r; });
+          return secondCg;
+        },
+      } as unknown as typeof CodeGraph);
+
+      const p1 = engine.retryInitialize(repoDir);
+      const p2 = engine.retryInitialize(repoDir);
+      await new Promise((r) => setTimeout(r, 10));
+      releaseFirst();
+      await p1;
+      releaseSecond();
+      await p2;
+
+      expect(call).toBe(2);
+      expect(firstClosed).toBe(0);
+      expect(secondClosed).toBe(1);
+      expect((engine as unknown as { cg: CodeGraph | null }).cg).toBe(firstCg);
+    } finally {
+      __setLoadCodeGraphForTests(null);
+      engine.stop();
+      if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedXdg;
+      if (savedAppData === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = savedAppData;
+      __clearAttachCachesForTests();
+      fs.rmSync(tmpXdg, { recursive: true, force: true });
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
 });

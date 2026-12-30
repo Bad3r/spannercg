@@ -214,11 +214,26 @@ export class MCPEngine {
         try { opened.close(); } catch { /* ignore */ }
         return;
       }
-      const mtimeChanged = this.configChecked && this.readConfigMtimeMs() !== mtimeBefore;
+      const mtimeChanged = this.readConfigMtimeMs() !== mtimeBefore;
       if (opened.isAttached() && (this.configGen !== gen || mtimeChanged)) {
         try { opened.close(); } catch { /* ignore */ }
-        if (mtimeChanged) this.refreshConfigIfChanged();
+        if (mtimeChanged) {
+          if (this.configChecked) {
+            this.refreshConfigIfChanged();
+          } else {
+            this.configGen++;
+            clearAttachCaches();
+            this.toolHandler.clearAttachedProjectCache();
+          }
+        }
         continue;
+      }
+      // Concurrent retryInitialize() calls do not share initPromise; if another
+      // caller already bound a valid default graph while we awaited open, keep
+      // it and close this redundant handle.
+      if (this.toolHandler.hasDefaultCodeGraph()) {
+        try { opened.close(); } catch { /* ignore */ }
+        return;
       }
       if (this.cg) {
         try { this.cg.close(); } catch { /* ignore */ }
