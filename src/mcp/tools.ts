@@ -49,7 +49,7 @@ import { isGeneratedFile } from '../extraction/generated-detection';
 import { scanDynamicDispatch } from './dynamic-boundaries';
 import { createSourceProvider, type SourceProvider } from './source-provider';
 import { RepoRouter, RegistryUnavailableError, type RepoInfo } from './repo-router';
-import { AttachResolutionError } from '../db/attach-resolver';
+import { AttachResolutionError, resolveRegistryCoords } from '../db/attach-resolver';
 import { getUpdateNotice } from '../upgrade/update-check';
 
 /**
@@ -861,7 +861,14 @@ function withRequiredProjectPath(defs: ToolDefinition[]): ToolDefinition[] {
 export function getStaticTools(): ToolDefinition[] {
   const raw = process.env.SPANNERCG_MCP_TOOLS;
   if (!raw || !raw.trim()) {
-    return tools.filter(t => DEFAULT_MCP_TOOLS.has(t.name.replace(/^spannercg_/, '')));
+    const visible = tools.filter(t => DEFAULT_MCP_TOOLS.has(t.name.replace(/^spannercg_/, '')));
+    try {
+      if (resolveRegistryCoords()) {
+        const lr = tools.find(t => t.name === 'spannercg_list_repos');
+        if (lr && !visible.some(t => t.name === lr.name)) return [...visible, lr];
+      }
+    } catch { /* best-effort static surface */ }
+    return visible;
   }
   const allow = new Set(raw.split(',').map(s => s.trim().replace(/^spannercg_/, '')).filter(Boolean));
   return allow.size ? tools.filter(t => allow.has(t.name.replace(/^spannercg_/, ''))) : tools;
@@ -1355,6 +1362,28 @@ export class ToolHandler {
       // the (still stale) handle keeps serving and the next call retries.
     }
     return cg;
+  }
+
+  /**
+   * Evict and close attached cross-project entries in `projectCache` (e.g. when
+   * global backend config changes or a repo is dropped/recreated). Local
+   * SQLite handles stay cached.
+   */
+  clearAttachedProjectCache(): void {
+    for (const [root, cg] of [...this.projectCache.entries()]) {
+      if (!cg.isAttached()) continue;
+      this.projectCache.delete(root);
+      try {
+        cg.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /** Trigger a background list refresh on the currently bound router, if any. */
+  warmRepoRouter(): void {
+    this.repoRouter?.warm();
   }
 
   /**

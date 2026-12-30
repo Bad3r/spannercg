@@ -223,9 +223,8 @@ export class RepoRouter {
   }
 
   /** Resolve a name to a repo, refreshing the list once on an initial miss or
-   *  when a handle is already cached for the resolved repo (so a live `sync`
-   *  that bumped `repos.updated_at` invalidates the cached handle after the
-   *  freshness TTL). */
+   *  when a cached positive resolution is older than `freshnessTtlMs` (so a live
+   *  `sync` or `drop-repo` becomes visible for both open and unopened repos). */
   async resolve(name: string): Promise<RepoResolution> {
     const freshnessTtlMs = this.deps?.resolveFreshnessTtlMs ?? RESOLVE_FRESHNESS_TTL_MS;
     const hadCache = this.listCache !== null;
@@ -233,7 +232,7 @@ export class RepoRouter {
     let res = resolveRepoName(name, await this.listRepos());
     if (!res.ok && res.reason === 'unknown' && hadCache) {
       res = resolveRepoName(name, await this.listRepos(true));
-    } else if (res.ok && hadCache && this.handles.has(res.repo.repoId) && cacheAge >= freshnessTtlMs) {
+    } else if (res.ok && hadCache && cacheAge >= freshnessTtlMs) {
       res = resolveRepoName(name, await this.listRepos(true));
     }
     return res;

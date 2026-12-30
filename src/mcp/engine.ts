@@ -78,6 +78,8 @@ export class MCPEngine {
   // project is open — workers each hold their own WAL read connection.
   private queryPool: QueryPool | null = null;
   private configChecked = false;
+  /** Coordinates the bound router was built from; null when none is bound. */
+  private routerKey: string | null = null;
   private configMtimeMs: number | null = null;
 
   constructor(opts: MCPEngineOptions = {}) {
@@ -147,6 +149,7 @@ export class MCPEngine {
     const current = this.readConfigMtimeMs();
     if (current === this.configMtimeMs) return;
     clearAttachCaches();
+    this.toolHandler.clearAttachedProjectCache();
     if (this.cg?.isAttached()) {
       try {
         this.cg.close();
@@ -156,7 +159,7 @@ export class MCPEngine {
       this.cg = null;
       this.toolHandler.clearDefaultCodeGraph();
     }
-    this.configureRepoRouter(this.projectPath ?? process.cwd());
+    this.configureRepoRouter(this.projectPath ?? process.cwd(), true);
   }
 
   /** Whether the default project's SpannerCG is open. */
@@ -239,16 +242,26 @@ export class MCPEngine {
    * on the instance become queryable by `repo`. Best-effort — a missing
    * registry just leaves cross-repo off.
    */
-  private configureRepoRouter(_root: string): void {
+  private configureRepoRouter(_root: string, force = false): void {
     this.configChecked = true;
     this.configMtimeMs = this.readConfigMtimeMs();
     try {
       const coords = resolveRegistryCoords();
+      // Every session that finds no local project lands here again. Reuse the
+      // router when coordinates match unless forced (config mtime reset), so
+      // open repo handles stay warm while `touch -m config.json` still resets.
+      const key = coords ? JSON.stringify(coords) : null;
+      if (!force && key !== null && key === this.routerKey) {
+        this.toolHandler.warmRepoRouter();
+        return;
+      }
       const router = coords ? new RepoRouter(coords) : null;
       this.toolHandler.setRepoRouter(router);
+      this.routerKey = key;
       router?.warm(); // background list fetch so initialize's note is warm
     } catch {
       this.toolHandler.setRepoRouter(null);
+      this.routerKey = null;
     }
   }
 

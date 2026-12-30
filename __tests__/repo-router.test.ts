@@ -344,6 +344,35 @@ describe('MCPEngine config.json mtimeMs hot-reload', () => {
       expect(secondRouter!.instanceLabel).toBe('omni @ 127.0.0.1:15000');
       expect(attachedClosed).toBe(1);
       expect(engine.hasDefaultCodeGraph()).toBe(false);
+
+      // 5. Same coords with bumped config.json mtime STILL forces router replacement
+      //    and evicts attached entries from projectCache while keeping local ones open.
+      const handlerWithCache = engine.getToolHandler() as unknown as {
+        repoRouter: RepoRouter | null;
+        projectCache: Map<string, CodeGraph>;
+      };
+      let cachedAttachedClosed = 0;
+      let cachedLocalClosed = 0;
+      const cachedAttached = {
+        isAttached: () => true,
+        close: () => { cachedAttachedClosed++; },
+      } as unknown as CodeGraph;
+      const cachedLocal = {
+        isAttached: () => false,
+        close: () => { cachedLocalClosed++; },
+      } as unknown as CodeGraph;
+      handlerWithCache.projectCache.set('/fake/attached', cachedAttached);
+      handlerWithCache.projectCache.set('/fake/local', cachedLocal);
+
+      const touched = new Date(Date.now() + 10_000);
+      fs.utimesSync(cfgFile, touched, touched);
+      const thirdRouter = (engine.getToolHandler() as unknown as { repoRouter: RepoRouter | null }).repoRouter;
+      expect(thirdRouter).not.toBeNull();
+      expect(thirdRouter).not.toBe(secondRouter);
+      expect(cachedAttachedClosed).toBe(1);
+      expect(cachedLocalClosed).toBe(0);
+      expect(handlerWithCache.projectCache.has('/fake/attached')).toBe(false);
+      expect(handlerWithCache.projectCache.has('/fake/local')).toBe(true);
     } finally {
       warmSpy.mockRestore();
       engine.stop();
@@ -355,5 +384,30 @@ describe('MCPEngine config.json mtimeMs hot-reload', () => {
       fs.rmSync(tmpXdg, { recursive: true, force: true });
       fs.rmSync(emptyWorkspace, { recursive: true, force: true });
     }
+  });
+
+  it('refreshes catalog for an unopened repo once resolveFreshnessTtlMs expires', async () => {
+    let row = fakeRegistryRow({ graph_database: 'cg-acme-v1' });
+    let listCalls = 0;
+    const router = new RepoRouter(
+      { backend: 'omni', instance: 'default', database: 'codegraph-registry', endpoint: 'localhost:15000' },
+      {
+        resolveFreshnessTtlMs: 0,
+        listRepos: async () => {
+          listCalls++;
+          return [row];
+        },
+      }
+    );
+    const first = await router.resolve('service-a');
+    expect(first.ok && first.repo.graphDatabase).toBe('cg-acme-v1');
+    expect(listCalls).toBe(1);
+
+    // Note: router.open() was NEVER called for `service-a`.
+    row = fakeRegistryRow({ graph_database: 'cg-acme-v2' });
+    const second = await router.resolve('service-a');
+    expect(second.ok && second.repo.graphDatabase).toBe('cg-acme-v2');
+    expect(listCalls).toBe(2);
+    router.closeAll();
   });
 });
