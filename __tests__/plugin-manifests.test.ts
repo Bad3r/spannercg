@@ -51,7 +51,8 @@ function parseSkillFrontmatter(raw: string): Record<string, string> {
 describe('agent plugin manifests and assets (plugin/)', () => {
   const pkg = readJson('package.json');
   const expectedVersion: string = pkg.version;
-  const expectedPkgRef = `${pkg.name}@${expectedVersion}`;
+  // Fork build metadata is not published to npm, so pins name the base release.
+  const expectedPkgRef = `${pkg.name}@${expectedVersion.split('+')[0]}`;
 
   it('keeps all plugin manifest versions synchronized with package.json', () => {
     const manifests = [
@@ -70,7 +71,7 @@ describe('agent plugin manifests and assets (plugin/)', () => {
     }
   });
 
-  it('pins npx launches to the exact package.json version across all MCP configs', () => {
+  it('pins npx launches to the published package.json version across all MCP configs', () => {
     const mcpSpecs: Array<{ file: string; getServer: (d: Record<string, any>) => any; expectType?: string }> = [
       { file: 'plugin/mcp.json', getServer: (d) => d.mcpServers?.spannercg, expectType: 'stdio' },
       { file: 'plugin/mcp_config.json', getServer: (d) => d.mcpServers?.spannercg },

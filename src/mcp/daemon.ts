@@ -62,7 +62,7 @@ import {
   getDaemonSocketCandidates,
   getDaemonSocketPath,
 } from './daemon-paths';
-import { CodeGraphPackageVersion } from './version';
+import { CodeGraphBuildVersion } from './version';
 import { registerDaemon, deregisterDaemon } from './daemon-registry';
 
 /** Default idle linger after the last client disconnects. */
@@ -275,7 +275,7 @@ export class Daemon {
 
     const lock: DaemonLockInfo = {
       pid: process.pid,
-      version: CodeGraphPackageVersion,
+      version: CodeGraphBuildVersion,
       socketPath: this.socketPath,
       startedAt: Date.now(),
     };
@@ -298,7 +298,7 @@ export class Daemon {
     registerDaemon({ root: this.projectRoot, ...lock });
 
     process.stderr.write(
-      `[SpannerCG daemon] Listening on ${this.socketPath} (pid ${process.pid}, v${CodeGraphPackageVersion}). Idle timeout ${this.idleTimeoutMs}ms.\n`
+      `[SpannerCG daemon] Listening on ${this.socketPath} (pid ${process.pid}, v${CodeGraphBuildVersion}). Idle timeout ${this.idleTimeoutMs}ms.\n`
     );
 
     // No clients yet: arm the idle timer immediately so a daemon that nobody
@@ -364,7 +364,7 @@ export class Daemon {
     // Hello first so the proxy can verify versions before piping any
     // application bytes. The proxy reads exactly one line, then forwards.
     const hello: DaemonHello = {
-      spannercg: CodeGraphPackageVersion,
+      spannercg: CodeGraphBuildVersion,
       pid: process.pid,
       socketPath: this.socketPath,
       protocol: 1,
@@ -569,7 +569,7 @@ export function tryAcquireDaemonLock(projectRoot: string): AcquireResult {
 
   const info: DaemonLockInfo = {
     pid: process.pid,
-    version: CodeGraphPackageVersion,
+    version: CodeGraphBuildVersion,
     socketPath: getDaemonSocketPath(projectRoot),
     startedAt: Date.now(),
   };

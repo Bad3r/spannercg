@@ -1,6 +1,6 @@
 {
   "name": "spannercg",
-  "version": "0.1.19",
+  "version": "0.1.19+bad3r.1",
   "description": "Shared code graph on Cloud Spanner: verbatim source, call paths, and blast radius in one call.",
   "contextFileName": "SPANNERCG.md",
   "mcpServers": {
