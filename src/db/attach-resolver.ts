@@ -179,6 +179,7 @@ export function hasAttachIdentity(projectRoot: string, env: NodeJS.ProcessEnv = 
 /** Forget the coords micro-cache and attach resolution cache (e.g. when
  *  `~/.config/spannercg/config.json` changes mid-session or in tests). */
 export function clearAttachCaches(): void {
+  attachCacheGen++;
   coordsCache = null;
   resolutionCache.clear();
 }
@@ -236,6 +237,7 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
  * would. Failures are cached briefly (the repo may be onboarded any minute);
  * successes a bit longer (the DB name for a repo is stable between pushes).
  */
+let attachCacheGen = 0;
 const resolutionCache = new Map<string, { at: number; res: AttachResolution }>();
 const RESOLUTION_FAIL_TTL_MS = 60_000;
 const RESOLUTION_OK_TTL_MS = 5 * 60_000;
@@ -264,8 +266,12 @@ export async function resolveAttachBackend(
     return cached.res;
   }
 
+  const gen = attachCacheGen;
   const remember = (res: AttachResolution): AttachResolution => {
-    resolutionCache.set(projectRoot, { at: Date.now(), res });
+    // Do not repopulate the cache if clearAttachCaches() ran while awaiting the registry.
+    if (attachCacheGen === gen) {
+      resolutionCache.set(projectRoot, { at: Date.now(), res });
+    }
     return res;
   };
 

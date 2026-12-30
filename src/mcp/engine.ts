@@ -35,8 +35,13 @@ import { globalConfigPath } from '../setup/global-config';
 // the daemon it spawns) bind + register tools in ~Node-startup time instead of
 // ~800ms, closing the "No such tool available" cold-start race that made headless
 // agents flounder. require() is sync + cached on the CommonJS build.
+let loadCodeGraphForTests: typeof import('../index').default | null = null;
+/** Test seam matching `tools.ts`: vitest transforms bypass lazy CJS `require('../index')`. */
+export function __setLoadCodeGraphForTests(cls: typeof import('../index').default | null): void {
+  loadCodeGraphForTests = cls;
+}
 const loadCodeGraph = (): typeof import('../index').default =>
-  (require('../index') as typeof import('../index')).default;
+  loadCodeGraphForTests ?? (require('../index') as typeof import('../index')).default;
 
 export interface MCPEngineOptions {
   /**
@@ -78,6 +83,8 @@ export class MCPEngine {
   // project is open — workers each hold their own WAL read connection.
   private queryPool: QueryPool | null = null;
   private configChecked = false;
+  /** Incremented on config invalidation/stop so stale async opens are discarded. */
+  private configGen = 0;
   /** Coordinates the bound router was built from; null when none is bound. */
   private routerKey: string | null = null;
   private configMtimeMs: number | null = null;
@@ -148,6 +155,7 @@ export class MCPEngine {
     if (this.closed || !this.configChecked) return;
     const current = this.readConfigMtimeMs();
     if (current === this.configMtimeMs) return;
+    this.configGen++;
     clearAttachCaches();
     this.toolHandler.clearAttachedProjectCache();
     if (this.cg?.isAttached()) {
@@ -195,6 +203,41 @@ export class MCPEngine {
     }
   }
 
+  private async openAndBindDefault(resolvedRoot: string): Promise<void> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const gen = this.configGen;
+      const mtimeBefore = this.readConfigMtimeMs();
+      const opened = isInitialized(resolvedRoot)
+        ? await loadCodeGraph().open(resolvedRoot)
+        : await loadCodeGraph().openForQueries(resolvedRoot);
+      if (this.closed) {
+        try { opened.close(); } catch { /* ignore */ }
+        return;
+      }
+      const mtimeChanged = this.configChecked && this.readConfigMtimeMs() !== mtimeBefore;
+      if (opened.isAttached() && (this.configGen !== gen || mtimeChanged)) {
+        try { opened.close(); } catch { /* ignore */ }
+        if (mtimeChanged) this.refreshConfigIfChanged();
+        continue;
+      }
+      if (this.cg) {
+        try { this.cg.close(); } catch { /* ignore */ }
+        this.cg = null;
+      }
+      this.cg = opened;
+      this.projectPath = resolvedRoot;
+      this.toolHandler.setDefaultCodeGraph(opened);
+      this.toolHandler.setDefaultOpenFailure(null);
+      this.configureRepoRouter(resolvedRoot);
+      if (this.cg && !this.cg.isAttached()) {
+        this.startWatching();
+        this.catchUpSync();
+        this.maybeStartPool(resolvedRoot);
+      }
+      return;
+    }
+  }
+
   /**
    * Synchronous last-resort init used by the per-session retry loop when the
    * background `ensureInitialized` already finished (or failed) and we need
@@ -207,23 +250,7 @@ export class MCPEngine {
     const resolvedRoot = findNearestCodeGraphRoot(searchFrom);
     if (!resolvedRoot) return;
     try {
-      // Close any previously failed instance to avoid leaking resources.
-      if (this.cg) {
-        try { this.cg.close(); } catch { /* ignore */ }
-        this.cg = null;
-      }
-      this.cg = isInitialized(resolvedRoot)
-        ? await loadCodeGraph().open(resolvedRoot)
-        : await loadCodeGraph().openForQueries(resolvedRoot);
-      this.projectPath = resolvedRoot;
-      this.toolHandler.setDefaultCodeGraph(this.cg);
-      this.toolHandler.setDefaultOpenFailure(null);
-      this.configureRepoRouter(resolvedRoot);
-      if (!this.cg.isAttached()) {
-        this.startWatching();
-        this.catchUpSync();
-        this.maybeStartPool(resolvedRoot);
-      }
+      await this.openAndBindDefault(resolvedRoot);
     } catch (err) {
       // Still failing — caller will try again on the next tool call. Keep the
       // PRECISE attach-resolution reason (repo not onboarded / registry
@@ -249,6 +276,7 @@ export class MCPEngine {
       // changed; invalidate caches and force router replacement instead of
       // silently overwriting `configMtimeMs` and masking refreshConfigIfChanged().
       force = true;
+      this.configGen++;
       clearAttachCaches();
       this.toolHandler.clearAttachedProjectCache();
       if (this.cg?.isAttached()) {
@@ -299,6 +327,7 @@ export class MCPEngine {
   stop(): void {
     if (this.closed) return;
     this.closed = true;
+    this.configGen++;
     // Detach + terminate the worker pool first so no tool call routes to a
     // worker mid-teardown; outstanding pool calls resolve with graceful guidance.
     this.toolHandler.setQueryPool(null);
@@ -332,17 +361,7 @@ export class MCPEngine {
 
     this.projectPath = resolvedRoot;
     try {
-      this.cg = isInitialized(resolvedRoot)
-        ? await loadCodeGraph().open(resolvedRoot)
-        : await loadCodeGraph().openForQueries(resolvedRoot);
-      this.toolHandler.setDefaultCodeGraph(this.cg);
-      this.toolHandler.setDefaultOpenFailure(null);
-      this.configureRepoRouter(resolvedRoot);
-      if (!this.cg.isAttached()) {
-        this.startWatching();
-        this.catchUpSync();
-        this.maybeStartPool(resolvedRoot);
-      }
+      await this.openAndBindDefault(resolvedRoot);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (err instanceof Error && err.name === 'AttachResolutionError') {

@@ -552,4 +552,50 @@ describe('nix-option-path synthesizer', () => {
         .sort()
     ).toEqual(['mod-a.nix', 'mod-b.nix']);
   });
+
+  it('attributes flake references to their owning binding and lets nested functions take precedence', async () => {
+    fs.writeFileSync(
+      path.join(dir, 'base.nix'),
+      `_: {
+  flake.nixosModules.base = { a = 1; };
+  flake.lib.helper = x: x;
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'desktop.nix'),
+      `{ self, ... }:
+{
+  flake.nixosModules.desktop.imports = [ self.nixosModules.base ];
+  wrapper = {
+    innerFn = x: self.lib.helper x;
+  };
+}
+`
+    );
+
+    const cg = await CodeGraph.init(dir, { silent: true });
+    await cg.indexAll();
+    const db = (cg as any).db.db;
+    const flakeEdges = db
+      .prepare(
+        `SELECT s.name sourceName, s.kind sourceKind, s.file_path sf,
+                json_extract(e.metadata,'$.flakePath') flakePath
+         FROM edges e JOIN nodes s ON s.id = e.source
+         WHERE json_extract(e.metadata,'$.synthesizedBy') = 'nix-flake-module'
+           AND s.file_path = 'desktop.nix'`
+      )
+      .all() as Array<{ sourceName: string; sourceKind: string; sf: string; flakePath: string }>;
+    cg.destroy();
+
+    const impEdge = flakeEdges.find((e) => e.flakePath === 'flake.nixosModules.base');
+    expect(impEdge).toBeDefined();
+    expect(impEdge!.sourceName).toBe('flake.nixosModules.desktop.imports');
+    expect(impEdge!.sourceKind).toBe('variable');
+
+    const fnEdge = flakeEdges.find((e) => e.flakePath === 'flake.lib.helper');
+    expect(fnEdge).toBeDefined();
+    expect(fnEdge!.sourceName).toBe('innerFn');
+    expect(fnEdge!.sourceKind).toBe('function');
+  });
 });

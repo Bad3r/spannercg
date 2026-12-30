@@ -17,10 +17,10 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { RepoRouter, resolveRepoName, type RepoInfo } from '../src/mcp/repo-router';
-import { MCPEngine } from '../src/mcp/engine';
+import { MCPEngine, __setLoadCodeGraphForTests } from '../src/mcp/engine';
 import { globalConfigPath, writeConnectionProfile } from '../src/setup/global-config';
-import { __clearAttachCachesForTests } from '../src/db/attach-resolver';
-import type { CodeGraph } from '../src/index';
+import { __clearAttachCachesForTests, resolveAttachBackend } from '../src/db/attach-resolver';
+import { CodeGraph } from '../src/index';
 import type { RegistryRepoRow } from '../src/registry/registry-store';
 
 const repo = (repoId: string): RepoInfo => ({
@@ -433,5 +433,120 @@ describe('MCPEngine config.json mtimeMs hot-reload', () => {
     expect(second.ok && second.repo.graphDatabase).toBe('cg-v2');
     expect(listCalls).toBe(2); // single refresh, NOT 3
     router.closeAll();
+  });
+
+  it('does not repopulate attach resolutionCache when clearAttachCaches runs while listRepos is pending', async () => {
+    const tmpXdg = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-attach-gen-'));
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-attach-repo-'));
+    const savedXdg = process.env.XDG_CONFIG_HOME;
+    const savedAppData = process.env.APPDATA;
+    try {
+      process.env.XDG_CONFIG_HOME = tmpXdg;
+      process.env.APPDATA = tmpXdg;
+      writeConnectionProfile(
+        { backend: 'omni', endpoint: '127.0.0.1:15000', project: 'default', instance: 'default' },
+        { registryDatabase: 'codegraph-registry' }
+      );
+      fs.writeFileSync(path.join(repoDir, 'spannercg.json'), JSON.stringify({ repoId: 'acme/service-a' }));
+      __clearAttachCachesForTests();
+
+      let releaseFirst!: () => void;
+      let calls = 0;
+      const firstPromise = resolveAttachBackend(repoDir, {
+        listRepos: async () => {
+          calls++;
+          await new Promise<void>((r) => { releaseFirst = r; });
+          return [fakeRegistryRow({ graph_database: 'cg-old' })];
+        },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      // Config switch clears attach caches while the first registry lookup is in flight.
+      __clearAttachCachesForTests();
+      releaseFirst();
+      const firstRes = await firstPromise;
+      expect(firstRes.ok && firstRes.cfg.database).toBe('cg-old');
+
+      // Subsequent lookup MUST NOT reuse the stale `cg-old` result.
+      const secondRes = await resolveAttachBackend(repoDir, {
+        listRepos: async () => {
+          calls++;
+          return [fakeRegistryRow({ graph_database: 'cg-new' })];
+        },
+      });
+      expect(calls).toBe(2);
+      expect(secondRes.ok && secondRes.cfg.database).toBe('cg-new');
+    } finally {
+      if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedXdg;
+      if (savedAppData === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = savedAppData;
+      __clearAttachCachesForTests();
+      fs.rmSync(tmpXdg, { recursive: true, force: true });
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it('discards a stale attached default graph if refreshConfigIfChanged runs while openForQueries is pending', async () => {
+    const tmpXdg = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eng-gen-'));
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-eng-repo-'));
+    const savedXdg = process.env.XDG_CONFIG_HOME;
+    const savedAppData = process.env.APPDATA;
+    const engine = new MCPEngine({ watch: false });
+    try {
+      process.env.XDG_CONFIG_HOME = tmpXdg;
+      process.env.APPDATA = tmpXdg;
+      writeConnectionProfile(
+        { backend: 'omni', endpoint: '127.0.0.1:15000', project: 'default', instance: 'default' },
+        { registryDatabase: 'codegraph-registry' }
+      );
+      fs.writeFileSync(path.join(repoDir, 'spannercg.json'), JSON.stringify({ repoId: 'acme/service-a' }));
+      __clearAttachCachesForTests();
+      // Prime configChecked / configMtimeMs on the engine.
+      (engine as unknown as { configureRepoRouter(root: string): void }).configureRepoRouter(repoDir);
+
+      let oldClosed = 0;
+      let newClosed = 0;
+      let call = 0;
+      const oldCg = { isAttached: () => true, close: () => { oldClosed++; }, getProjectRoot: () => repoDir } as unknown as CodeGraph;
+      const newCg = { isAttached: () => true, close: () => { newClosed++; }, getProjectRoot: () => repoDir } as unknown as CodeGraph;
+
+      let releaseOld!: () => void;
+      __setLoadCodeGraphForTests({
+        openForQueries: async () => {
+          call++;
+          if (call === 1) {
+            await new Promise<void>((r) => { releaseOld = r; });
+            return oldCg;
+          }
+          return newCg;
+        },
+      } as unknown as typeof CodeGraph);
+
+      const initPromise = engine.retryInitialize(repoDir);
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Bump config.json mtime and trigger refreshConfigIfChanged() mid-open.
+      const cfgFile = globalConfigPath();
+      const future = new Date(Date.now() + 5000);
+      fs.utimesSync(cfgFile, future, future);
+      engine.refreshConfigIfChanged();
+      releaseOld();
+
+      await initPromise;
+      expect(call).toBe(2);
+      expect(oldClosed).toBe(1);
+      expect(newClosed).toBe(0);
+      expect((engine as unknown as { cg: CodeGraph | null }).cg).toBe(newCg);
+    } finally {
+      __setLoadCodeGraphForTests(null);
+      engine.stop();
+      if (savedXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+      else process.env.XDG_CONFIG_HOME = savedXdg;
+      if (savedAppData === undefined) delete process.env.APPDATA;
+      else process.env.APPDATA = savedAppData;
+      __clearAttachCachesForTests();
+      fs.rmSync(tmpXdg, { recursive: true, force: true });
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 });

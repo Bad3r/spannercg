@@ -179,11 +179,15 @@ function emitFileImport(ctx: ExtractorContext, importPath: string, anchorNode: S
   }
 }
 
-const bindingOwnerStacks = new WeakMap<ExtractorContext, string[]>();
+// Keyed by the shared `ctx.nodeStack` array (makeExtractorContext returns a fresh
+// wrapper object per visited node). Recording `depth` ensures a nested function
+// that pushes onto `ctx.nodeStack` takes precedence over an outer variable binding.
+const bindingOwnerStacks = new WeakMap<readonly string[], Array<{ id: string; depth: number }>>();
 
 function getBindingOwnerId(ctx: ExtractorContext): string | undefined {
-  const stack = bindingOwnerStacks.get(ctx);
-  if (stack && stack.length > 0) return stack[stack.length - 1];
+  const stack = bindingOwnerStacks.get(ctx.nodeStack);
+  const top = stack && stack.length > 0 ? stack[stack.length - 1] : undefined;
+  if (top && top.depth === ctx.nodeStack.length) return top.id;
   return ctx.nodeStack[ctx.nodeStack.length - 1];
 }
 
@@ -251,9 +255,10 @@ export const nixExtractor: LanguageExtractor = {
         }
 
         if (varNode) {
-          let stack = bindingOwnerStacks.get(ctx);
-          if (!stack) bindingOwnerStacks.set(ctx, (stack = []));
-          stack.push(varNode.id);
+          const scopeKey = ctx.nodeStack;
+          let stack = bindingOwnerStacks.get(scopeKey);
+          if (!stack) bindingOwnerStacks.set(scopeKey, (stack = []));
+          stack.push({ id: varNode.id, depth: scopeKey.length });
           try {
             ctx.visitNode(valueNode);
           } finally {
