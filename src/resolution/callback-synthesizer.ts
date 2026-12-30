@@ -30,7 +30,7 @@
  * tagged `provenance:'heuristic'`. See docs/design/callback-edge-synthesis.md.
  */
 import type { Edge, Node, NodeKind } from '../types';
-import type { QueryBuilder } from '../db/queries';
+import type { QueryBuilder, SynthesizedEdgeRow } from '../db/queries';
 import type { ResolutionContext } from './types';
 import { isGeneratedFile } from '../extraction/generated-detection';
 import { stripCommentsForRegex } from './strip-comments';
@@ -3691,6 +3691,125 @@ async function nixFlakeModuleEdges(queries: QueryBuilder, onYield: MaybeYield): 
     }
   }
   return edges;
+}
+
+const NIX_SYNTH_TAGS = ['nix-option-path', 'nix-flake-module'] as const;
+const NIX_SYNTH_TAG_SET = new Set<string>(NIX_SYNTH_TAGS);
+
+function nixEdgeIdentityKey(
+  source: string,
+  target: string,
+  kind: string,
+  line: number | null | undefined,
+  col: number | null | undefined
+): string {
+  return `${source}|${target}|${kind}|${line ?? ''}|${col ?? ''}`;
+}
+
+/**
+ * Re-synthesize Nix option-path and Dendritic flake-module edges after an
+ * incremental sync. Reconciles the persisted Nix synthesized edges against the
+ * freshly computed set and reports unchanged source files whose outgoing edges
+ * changed so stateless remote pushes re-upload those files and drop stale edges.
+ */
+export async function resynthesizeNixForFiles(
+  queries: QueryBuilder,
+  priorEdges: readonly SynthesizedEdgeRow[],
+  changedFilePaths: readonly string[],
+  onYield?: MaybeYield
+): Promise<{
+  added: number;
+  removed: number;
+  dirtyFiles: string[];
+  deleted: Array<{ source: string; target: string; kind: string; line: number | null; col: number | null }>;
+}> {
+  const yieldToLoop = onYield ?? createYielder();
+  const raw = [
+    ...(await nixOptionPathEdges(queries, yieldToLoop)),
+    ...(await nixFlakeModuleEdges(queries, yieldToLoop)),
+  ];
+
+  // Mirror full-index merge dedupe: skip candidates already claimed by a
+  // heuristic edge from another synthesizer pass, and dedupe by edge identity.
+  const synthesizedByOf = (e: Edge): string | undefined =>
+    (e.metadata as { synthesizedBy?: string } | undefined)?.synthesizedBy;
+  const outgoingMemo = new Map<string, Edge[]>();
+  const claimedByOtherPass = (e: Edge): boolean => {
+    let out = outgoingMemo.get(e.source);
+    if (!out) {
+      out = queries.getOutgoingEdges(e.source);
+      outgoingMemo.set(e.source, out);
+    }
+    return out.some((x) => {
+      if (x.target !== e.target || x.provenance !== 'heuristic') return false;
+      const tag = synthesizedByOf(x);
+      return tag === undefined || !NIX_SYNTH_TAG_SET.has(tag);
+    });
+  };
+
+  const fresh: Edge[] = [];
+  const freshKeys = new Set<string>();
+  for (const e of raw) {
+    const key = nixEdgeIdentityKey(e.source, e.target, e.kind, e.line, e.column);
+    if (freshKeys.has(key) || claimedByOtherPass(e)) continue;
+    freshKeys.add(key);
+    fresh.push(e);
+  }
+
+  const current = queries.getSynthesizedEdgesByTags(NIX_SYNTH_TAGS);
+  const currentKeys = new Set(
+    current.map((r) => nixEdgeIdentityKey(r.source, r.target, r.kind, r.line, r.col))
+  );
+
+  const staleCurrent = current.filter(
+    (r) => !freshKeys.has(nixEdgeIdentityKey(r.source, r.target, r.kind, r.line, r.col))
+  );
+  for (const row of staleCurrent) {
+    queries.deleteEdgeByIdentity(row.source, row.target, row.kind, row.line ?? undefined, row.col ?? undefined);
+  }
+
+  const toInsert = fresh.filter(
+    (e) => !currentKeys.has(nixEdgeIdentityKey(e.source, e.target, e.kind, e.line, e.column))
+  );
+  for (let i = 0; i < toInsert.length; i += 2000) {
+    queries.insertEdges(toInsert.slice(i, i + 2000));
+    await yieldToLoop();
+  }
+
+  const changedSet = new Set(changedFilePaths);
+  const priorKeys = new Set(
+    priorEdges.map((p) => nixEdgeIdentityKey(p.source, p.target, p.kind, p.line, p.col))
+  );
+  const dirtyFiles = new Set<string>();
+  const deleted: Array<{ source: string; target: string; kind: string; line: number | null; col: number | null }> = [];
+  for (const p of priorEdges) {
+    const key = nixEdgeIdentityKey(p.source, p.target, p.kind, p.line, p.col);
+    if (changedSet.has(p.sourceFile) || freshKeys.has(key)) continue;
+    if (!queries.getFileByPath(p.sourceFile)) continue;
+    dirtyFiles.add(p.sourceFile);
+    deleted.push({ source: p.source, target: p.target, kind: p.kind, line: p.line, col: p.col });
+  }
+
+  const addedSourceIds = [
+    ...new Set(
+      fresh
+        .filter((e) => !priorKeys.has(nixEdgeIdentityKey(e.source, e.target, e.kind, e.line, e.column)))
+        .map((e) => e.source)
+    ),
+  ];
+  if (addedSourceIds.length > 0) {
+    const sourceNodes = queries.getNodesByIds(addedSourceIds);
+    for (const node of sourceNodes.values()) {
+      if (!changedSet.has(node.filePath)) dirtyFiles.add(node.filePath);
+    }
+  }
+
+  return {
+    added: toInsert.length,
+    removed: staleCurrent.length,
+    dirtyFiles: [...dirtyFiles].sort(),
+    deleted,
+  };
 }
 
 async function erlangBehaviourDispatchEdges(queries: QueryBuilder, ctx: ResolutionContext, onYield: MaybeYield): Promise<Edge[]> {

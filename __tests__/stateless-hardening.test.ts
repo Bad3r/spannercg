@@ -511,4 +511,148 @@ describe('PR #65 hardening: stampAggregatesFromRemote', () => {
     await stampMetadata(mTruncated.store, queries, dir, ['a.ts']);
     expect(mTruncated.meta.get('agg_file_order')).toBe('null');
   });
+
+  it('hydrates unchanged Nix files only when a Nix file changes and skips duplicate flake refs in hydrateDirtyFilesForPush', async () => {
+    const { createHash } = await import('crypto');
+    const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+
+    // Case 1: Nix file changed -> hydrates unchanged Nix nodes, edges, and flake refs.
+    {
+      const { dir, queries, allEdges } = makeFixture();
+      const optPath = 'options.nix';
+      const conPath = 'consumer.nix';
+      const optContent = '{ lib, ... }: { options.demo.enable = lib.mkEnableOption "demo"; }\n';
+      const conContent = '{ config, ... }: { imports = [ config.flake.nixosModules.demo ]; }\n';
+      fs.writeFileSync(path.join(dir, optPath), optContent);
+      fs.writeFileSync(path.join(dir, conPath), conContent);
+
+      const optNode: Node = { ...makeNode('n-opt', 'options.demo.enable', optPath), language: 'nix', kind: 'variable' };
+      const conNode: Node = { ...makeNode('n-con', 'imports', conPath), language: 'nix', kind: 'variable' };
+      const nixEdge: Edge = {
+        ...makeEdge(conNode.id, optNode.id, conPath, 'heuristic'),
+        kind: 'references',
+        metadata: { synthesizedBy: 'nix-option-path', optionPath: 'demo.enable' },
+      };
+      const flakeRef = {
+        from_node_id: conNode.id,
+        reference_name: 'flake.nixosModules.demo',
+        reference_kind: 'references',
+        line: 1,
+        col: 1,
+        candidates: null,
+        file_path: conPath,
+        language: 'nix',
+        name_tail: 'demo',
+      };
+      const otherRef = {
+        from_node_id: conNode.id,
+        reference_name: 'someOtherRef',
+        reference_kind: 'references',
+        line: 2,
+        col: 1,
+        candidates: null,
+        file_path: conPath,
+        language: 'nix',
+        name_tail: 'someOtherRef',
+      };
+
+      const fetchedNodeFiles: string[] = [];
+      const store = {
+        getAllFiles: async () => [
+          {
+            path: optPath, contentHash: hash('old-opt'), language: 'nix',
+            size: optContent.length, modifiedAt: 1, indexedAt: 1, nodeCount: 1,
+            errors: [], extractorVersion: extractorVersion(), scipDocHash: null,
+          },
+          {
+            path: conPath, contentHash: hash(conContent), language: 'nix',
+            size: conContent.length, modifiedAt: 1, indexedAt: 1, nodeCount: 1,
+            errors: [], extractorVersion: extractorVersion(), scipDocHash: null,
+          },
+        ],
+        streamNodesByFilePaths: async (paths: string[], sink: (nodes: Node[]) => void) => {
+          fetchedNodeFiles.push(...paths);
+          const rows: Node[] = [];
+          if (paths.includes(optPath)) rows.push(optNode);
+          if (paths.includes(conPath)) rows.push(conNode);
+          if (rows.length) sink(rows);
+          return { rows: rows.length, firstRowMs: 0, procMs: 0 };
+        },
+        streamNodesByIds: async () => ({ rows: 0, firstRowMs: 0, procMs: 0 }),
+        streamNodesByNames: async () => ({ rows: 0, firstRowMs: 0, procMs: 0 }),
+        getIncomingEdgesForFiles: async () => [],
+        getNodesByFilePaths: async (paths: string[]) => (paths.includes(conPath) ? [conNode] : []),
+        getEdgesBySourceFiles: async (paths: string[]) => (paths.includes(conPath) ? [nixEdge] : []),
+        getFailedRefsByFilePaths: async (paths: string[]) => (paths.includes(conPath) ? [flakeRef, otherRef] : []),
+        getNodesByIds: async () => new Map([[optNode.id, optNode], [conNode.id, conNode]]),
+        getFailedRefsByTails: async () => [],
+        getImplementsEdgesByTargetNames: async () => [],
+        getMethodsOfClasses: async () => ({ methods: [], edges: [] }),
+        streamVerifiedOverridesBySourceIds: async () => ({ rows: 0, firstRowMs: 0, procMs: 0 }),
+      } as unknown as SpannerStore;
+
+      const hydrated = await hydrateScratchFromRemote({ queries, store, projectRoot: dir });
+      expect(hydrated.nixHydrated).toBe(true);
+      expect(fetchedNodeFiles).toContain(conPath);
+      expect(allEdges().some((e) => e.source === conNode.id && e.target === optNode.id)).toBe(true);
+      expect(queries.getNixFlakeRefs()).toHaveLength(1);
+
+      // Mark consumer.nix dirty with the nixEdge deleted; hydrateDirtyFilesForPush must
+      // exclude the stale edge AND skip re-inserting the already-hydrated flake.* ref.
+      queries.deleteEdgeByIdentity(nixEdge.source, nixEdge.target, nixEdge.kind, nixEdge.line, nixEdge.column);
+      queries.setMetadata('push_dirty_files', JSON.stringify([conPath]));
+      queries.setMetadata('push_dirty_deleted', JSON.stringify([
+        { source: nixEdge.source, target: nixEdge.target, kind: nixEdge.kind, line: nixEdge.line ?? null, col: nixEdge.column ?? null },
+      ]));
+      await hydrateDirtyFilesForPush({ queries, store, hydrated });
+      expect(allEdges().some((e) => e.source === conNode.id && e.target === optNode.id)).toBe(false);
+      expect(queries.getNixFlakeRefs()).toHaveLength(1);
+    }
+
+    // Case 2: Python-only change -> nixHydrated is false and unchanged .nix files are not fetched.
+    {
+      const { dir, queries } = makeFixture();
+      const pyPath = 'mod.py';
+      const nixPath = 'unchanged.nix';
+      const pyContent = 'def f(): return 1\n';
+      const nixContent = '{ a = 1; }\n';
+      fs.writeFileSync(path.join(dir, pyPath), pyContent);
+      fs.writeFileSync(path.join(dir, nixPath), nixContent);
+
+      const fetchedNodeFiles: string[] = [];
+      const store = {
+        getAllFiles: async () => [
+          {
+            path: pyPath, contentHash: hash('old-py'), language: 'python',
+            size: pyContent.length, modifiedAt: 1, indexedAt: 1, nodeCount: 1,
+            errors: [], extractorVersion: extractorVersion(), scipDocHash: null,
+          },
+          {
+            path: nixPath, contentHash: hash(nixContent), language: 'nix',
+            size: nixContent.length, modifiedAt: 1, indexedAt: 1, nodeCount: 1,
+            errors: [], extractorVersion: extractorVersion(), scipDocHash: null,
+          },
+        ],
+        streamNodesByFilePaths: async (paths: string[]) => {
+          fetchedNodeFiles.push(...paths);
+          return { rows: 0, firstRowMs: 0, procMs: 0 };
+        },
+        streamNodesByIds: async () => ({ rows: 0, firstRowMs: 0, procMs: 0 }),
+        streamNodesByNames: async () => ({ rows: 0, firstRowMs: 0, procMs: 0 }),
+        getIncomingEdgesForFiles: async () => [],
+        getNodesByFilePaths: async () => [],
+        getEdgesBySourceFiles: async () => [],
+        getFailedRefsByFilePaths: async () => [],
+        getNodesByIds: async () => new Map(),
+        getFailedRefsByTails: async () => [],
+        getImplementsEdgesByTargetNames: async () => [],
+        getMethodsOfClasses: async () => ({ methods: [], edges: [] }),
+        streamVerifiedOverridesBySourceIds: async () => ({ rows: 0, firstRowMs: 0, procMs: 0 }),
+      } as unknown as SpannerStore;
+
+      const hydrated = await hydrateScratchFromRemote({ queries, store, projectRoot: dir });
+      expect(hydrated.nixHydrated).toBe(false);
+      expect(fetchedNodeFiles).not.toContain(nixPath);
+    }
+  });
 });

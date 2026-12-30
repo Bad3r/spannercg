@@ -162,6 +162,16 @@ function rowToNode(row: NodeRow): Node {
   };
 }
 
+export interface SynthesizedEdgeRow {
+  source: string;
+  target: string;
+  kind: EdgeKind;
+  line: number | null;
+  col: number | null;
+  sourceFile: string;
+  synthesizedBy: string;
+}
+
 /**
  * Convert database row to Edge object
  */
@@ -2485,6 +2495,47 @@ export class QueryBuilder {
       filePath: row.file_path,
       language: row.language as Language,
       rowId: row.id,
+    }));
+  }
+
+  /**
+   * Count indexed files whose language is `'nix'`.
+   */
+  getNixFileCount(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS c FROM files WHERE language = 'nix'").get() as { c: number };
+    return row.c;
+  }
+
+  /**
+   * Return heuristic edges tagged with one of the given `metadata.synthesizedBy` values.
+   */
+  getSynthesizedEdgesByTags(tags: readonly string[]): SynthesizedEdgeRow[] {
+    if (tags.length === 0) return [];
+    const placeholders = tags.map(() => '?').join(', ');
+    const rows = this.db.prepare(
+      `SELECT e.source, e.target, e.kind, e.line, e.col, n.file_path AS source_file,
+              json_extract(e.metadata, '$.synthesizedBy') AS synthesized_by
+       FROM edges e
+       JOIN nodes n ON n.id = e.source
+       WHERE e.provenance = 'heuristic'
+         AND json_extract(e.metadata, '$.synthesizedBy') IN (${placeholders})`
+    ).all(...tags) as Array<{
+      source: string;
+      target: string;
+      kind: string;
+      line: number | null;
+      col: number | null;
+      source_file: string;
+      synthesized_by: string;
+    }>;
+    return rows.map((row) => ({
+      source: row.source,
+      target: row.target,
+      kind: row.kind as EdgeKind,
+      line: row.line ?? null,
+      col: row.col ?? null,
+      sourceFile: row.source_file,
+      synthesizedBy: row.synthesized_by,
     }));
   }
 

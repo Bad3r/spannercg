@@ -1024,6 +1024,14 @@ export class CodeGraph {
           try { return this.queries.isNameSegmentVocabEmpty(); } catch { return false; }
         })();
 
+        // Snapshot Nix file count and synthesized cross-file edges before sync
+        // mutates the graph so we can detect removed `.nix` files and mark
+        // affected unchanged owners dirty for stateless remote pushes.
+        const nixFilesBefore = this.queries.getNixFileCount();
+        const priorNixEdges = nixFilesBefore > 0
+          ? this.queries.getSynthesizedEdgesByTags(['nix-option-path', 'nix-flake-module'])
+          : [];
+
         const result = await this.orchestrator.sync(options.onProgress, options.paths);
 
         // Fold the store phase's WAL BEFORE the post-store reads below
@@ -1317,6 +1325,29 @@ export class CodeGraph {
               console.log(
                 `interface-impl bridges (sync): ${st.computed} computed over ${st.pairs} pairs, ` +
                 `${st.removed} stale removed in ${Date.now() - tBridge}ms`
+              );
+            }
+          } catch { /* synthesis is additive and optional — never fail a sync on it */ }
+        }
+
+        const nixChanged =
+          (result.changedFilePaths?.some((f) => f.endsWith('.nix')) ?? false) ||
+          (result.filesRemoved > 0 && nixFilesBefore > this.queries.getNixFileCount());
+        if (nixChanged) {
+          try {
+            const tNix = Date.now();
+            const { resynthesizeNixForFiles } = await import('./resolution/callback-synthesizer');
+            const st = await resynthesizeNixForFiles(this.queries, priorNixEdges, result.changedFilePaths ?? []);
+            if (st.dirtyFiles.length > 0 || st.deleted.length > 0) {
+              const priorDirty = new Set<string>(JSON.parse(this.queries.getMetadata('push_dirty_files') ?? '[]') as string[]);
+              for (const f of st.dirtyFiles) priorDirty.add(f);
+              this.queries.setMetadata('push_dirty_files', JSON.stringify([...priorDirty].sort()));
+              const priorDeleted = JSON.parse(this.queries.getMetadata('push_dirty_deleted') ?? '[]') as unknown[];
+              this.queries.setMetadata('push_dirty_deleted', JSON.stringify([...priorDeleted, ...st.deleted]));
+            }
+            if (st.added > 0 || st.removed > 0) {
+              console.log(
+                `nix bridges (sync): +${st.added} -${st.removed} (${st.dirtyFiles.length} unchanged file(s) dirty) in ${Date.now() - tNix}ms`
               );
             }
           } catch { /* synthesis is additive and optional — never fail a sync on it */ }

@@ -598,4 +598,124 @@ describe('nix-option-path synthesizer', () => {
     expect(fnEdge!.sourceName).toBe('innerFn');
     expect(fnEdge!.sourceKind).toBe('function');
   });
+
+  it('re-synthesizes Nix option and flake edges during incremental sync and tracks push dirty files', async () => {
+    fs.writeFileSync(
+      path.join(dir, 'options.nix'),
+      `{ lib, ... }:
+{
+  options.programs.demo.extended.enable = lib.mkEnableOption "demo";
+  options.programs.demo.extra = lib.mkOption { default = ""; };
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'flake-mod.nix'),
+      `{
+  flake.nixosModules.demo = {
+    programs.demo.extended.enable = false;
+  };
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'consumer.nix'),
+      `{ config, ... }:
+{
+  imports = [ config.flake.nixosModules.demo ];
+  config.programs.demo.extended = {
+    enable = true;
+  };
+}
+`
+    );
+
+    const cg = await CodeGraph.init(dir, { silent: true });
+    try {
+      await cg.indexAll();
+      const db = (cg as any).db.db;
+      const queries = (cg as any).queries;
+      const countNixTag = (tag: string, sf?: string): number => {
+        const sql = sf
+          ? `SELECT COUNT(*) AS c FROM edges e JOIN nodes n ON n.id = e.source WHERE e.provenance = 'heuristic' AND json_extract(e.metadata,'$.synthesizedBy') = ? AND n.file_path = ?`
+          : `SELECT COUNT(*) AS c FROM edges e WHERE e.provenance = 'heuristic' AND json_extract(e.metadata,'$.synthesizedBy') = ?`;
+        return (sf ? db.prepare(sql).get(tag, sf) : db.prepare(sql).get(tag)).c;
+      };
+      expect(countNixTag('nix-option-path', 'consumer.nix')).toBe(1);
+      expect(countNixTag('nix-flake-module', 'consumer.nix')).toBe(1);
+      expect(countNixTag('nix-option-path', 'flake-mod.nix')).toBe(1);
+
+      // 1. Comment-only edit to consumer.nix preserves both synthesized edges.
+      fs.writeFileSync(
+        path.join(dir, 'consumer.nix'),
+        `{ config, ... }:
+{
+  # comment-only edit
+  imports = [ config.flake.nixosModules.demo ];
+  config.programs.demo.extended = {
+    enable = true;
+  };
+}
+`
+      );
+      queries.setMetadata('push_dirty_files', '[]');
+      queries.setMetadata('push_dirty_deleted', '[]');
+      await cg.sync();
+      expect(countNixTag('nix-option-path', 'consumer.nix')).toBe(1);
+      expect(countNixTag('nix-flake-module', 'consumer.nix')).toBe(1);
+
+      // 2. Removing options.programs.demo.extended.enable cleans up unchanged consumers
+      // and records them in push_dirty_files + push_dirty_deleted.
+      fs.writeFileSync(
+        path.join(dir, 'options.nix'),
+        `{ lib, ... }:
+{
+  options.programs.demo.extra = lib.mkOption { default = ""; };
+}
+`
+      );
+      queries.setMetadata('push_dirty_files', '[]');
+      queries.setMetadata('push_dirty_deleted', '[]');
+      await cg.sync();
+      expect(countNixTag('nix-option-path', 'consumer.nix')).toBe(0);
+      expect(countNixTag('nix-option-path', 'flake-mod.nix')).toBe(0);
+      const dirtyRemoved = JSON.parse(queries.getMetadata('push_dirty_files') ?? '[]') as string[];
+      const deletedRemoved = JSON.parse(queries.getMetadata('push_dirty_deleted') ?? '[]') as Array<{ source: string; target: string }>;
+      expect(dirtyRemoved).toEqual(expect.arrayContaining(['consumer.nix', 'flake-mod.nix']));
+      expect(deletedRemoved.length).toBeGreaterThanOrEqual(2);
+
+      // 3. Re-adding options.programs.demo.extended.enable synthesizes edges back
+      // onto unchanged consumers and marks them dirty for push.
+      fs.writeFileSync(
+        path.join(dir, 'options.nix'),
+        `{ lib, ... }:
+{
+  options.programs.demo.extended.enable = lib.mkEnableOption "demo";
+  options.programs.demo.extra = lib.mkOption { default = ""; };
+}
+`
+      );
+      queries.setMetadata('push_dirty_files', '[]');
+      queries.setMetadata('push_dirty_deleted', '[]');
+      await cg.sync();
+      expect(countNixTag('nix-option-path', 'consumer.nix')).toBe(1);
+      expect(countNixTag('nix-option-path', 'flake-mod.nix')).toBe(1);
+      const dirtyAdded = JSON.parse(queries.getMetadata('push_dirty_files') ?? '[]') as string[];
+      expect(dirtyAdded).toEqual(expect.arrayContaining(['consumer.nix', 'flake-mod.nix']));
+
+      // 4. Deleting options.nix cleans up unchanged consumers and marks them dirty.
+      fs.unlinkSync(path.join(dir, 'options.nix'));
+      queries.setMetadata('push_dirty_files', '[]');
+      queries.setMetadata('push_dirty_deleted', '[]');
+      await cg.sync();
+      expect(countNixTag('nix-option-path', 'consumer.nix')).toBe(0);
+      expect(countNixTag('nix-option-path', 'flake-mod.nix')).toBe(0);
+      const dirtyDelFile = JSON.parse(queries.getMetadata('push_dirty_files') ?? '[]') as string[];
+      const deletedDelFile = JSON.parse(queries.getMetadata('push_dirty_deleted') ?? '[]') as Array<{ source: string; target: string }>;
+      expect(dirtyDelFile).toEqual(expect.arrayContaining(['consumer.nix', 'flake-mod.nix']));
+      expect(deletedDelFile.length).toBeGreaterThanOrEqual(2);
+    } finally {
+      cg.destroy();
+    }
+  });
 });

@@ -86,6 +86,8 @@ export interface HydrateResult {
   rescipped: string[];
   /** Names whose failed retry rows were pulled, from every file. */
   retryNames: string[];
+  /** True when unchanged `.nix` files were hydrated for cross-file Nix re-synthesis. */
+  nixHydrated: boolean;
   pulledNodes: number;
   pulledEdges: number;
   pulledRefs: number;
@@ -369,6 +371,36 @@ export async function hydrateScratchFromRemote(opts: {
   const onDisk = await scanDirectoryAsync(projectRoot);
   const added = onDisk.filter((p) => !inventoryPaths.has(p));
 
+  // Cross-file Nix synthesis (`nix-option-path`, `nix-flake-module`) reads
+  // declarations, flake refs, and prior synthesized edges across the Nix slice.
+  const hasAffectedNix =
+    changed.some((f) => f.endsWith('.nix')) ||
+    removed.some((f) => f.endsWith('.nix')) ||
+    added.some((f) => f.endsWith('.nix'));
+  const unchangedNix = hasAffectedNix
+    ? inventory.filter((f) => f.path.endsWith('.nix') && !affectedSet.has(f.path)).map((f) => f.path)
+    : [];
+  const removedNix = hasAffectedNix ? removed.filter((f) => f.endsWith('.nix')) : [];
+  const nixNodeFiles = [...unchangedNix, ...removedNix];
+  const pNixNodes = nixNodeFiles.length > 0
+    ? armed(streamFan('nixNodes', nixNodeFiles, (c) => store.streamNodesByFilePaths(c, nodeSink)))
+    : null;
+  const pNixRefs = unchangedNix.length > 0
+    ? armed(fan('nixRefs', unchangedNix, (c) => store.getFailedRefsByFilePaths(c))
+        .then((rows) => rows.filter((r) =>
+          r.language === 'nix' &&
+          r.reference_kind === 'references' &&
+          String(r.reference_name ?? '').startsWith('flake.')
+        )))
+    : null;
+  const pNixEdges = unchangedNix.length > 0
+    ? armed(fan('nixEdges', unchangedNix, (c) => store.getEdgesBySourceFiles(c))
+        .then((edges) => edges.filter((e) => {
+          const s = (e.metadata as { synthesizedBy?: string } | undefined)?.synthesizedBy;
+          return e.provenance === 'heuristic' && (s === 'nix-option-path' || s === 'nix-flake-module');
+        })))
+    : null;
+
   // ── 3+4+5: name-driven pulls (pre-parse the changed files) ────────────────
   const referenced = new Set<string>();
   const defined = new Set<string>();
@@ -486,6 +518,7 @@ export async function hydrateScratchFromRemote(opts: {
 
   if (pCandidates) await pCandidates;
 
+  const insertedRefKeys = new Set<string>();
   if (pRetry) {
     // A retry row's from-node usually lives in an UNCHANGED file (that's the
     // whole point of #1240 — the caller isn't being re-extracted), so its node
@@ -498,8 +531,25 @@ export async function hydrateScratchFromRemote(opts: {
           line: number; col: number; candidates: string | null;
           file_path: string; language: string; name_tail: string;
         });
+        insertedRefKeys.add(`${r.from_node_id}|${r.reference_name}|${r.reference_kind}|${r.line}|${r.col}`);
         pulledRefs++;
       } catch { /* duplicate or shape drift — retry is best-effort */ }
+    }
+  }
+
+  if (pNixNodes) await pNixNodes;
+  if (pNixEdges) {
+    const nixEdges = await pNixEdges;
+    queries.insertEdges(nixEdges);
+    pulledEdges += nixEdges.length;
+  }
+  if (pNixRefs) {
+    for (const r of await pNixRefs) {
+      const refKey = `${r.from_node_id}|${r.reference_name}|${r.reference_kind}|${r.line}|${r.col}`;
+      if (insertedRefKeys.has(refKey)) continue;
+      queries.insertFailedRefRow(r as FailedRefRow);
+      insertedRefKeys.add(refKey);
+      pulledRefs++;
     }
   }
 
@@ -567,6 +617,7 @@ export async function hydrateScratchFromRemote(opts: {
 
   return {
     inventory: inventory.length, changed, removed, rescipped, retryNames: [...defined],
+    nixHydrated: unchangedNix.length > 0,
     pulledNodes, pulledEdges, pulledRefs, hydrateMs,
   };
 }
@@ -588,7 +639,7 @@ export async function hydrateScratchFromRemote(opts: {
 export async function hydrateDirtyFilesForPush(opts: {
   queries: QueryBuilder;
   store: SpannerStore;
-  hydrated: Pick<HydrateResult, 'changed' | 'removed' | 'rescipped' | 'retryNames'>;
+  hydrated: Pick<HydrateResult, 'changed' | 'removed' | 'rescipped' | 'retryNames'> & { nixHydrated?: boolean };
 }): Promise<number> {
   const { queries, store, hydrated } = opts;
   let files: string[] = [];
@@ -618,7 +669,14 @@ export async function hydrateDirtyFilesForPush(opts: {
     },
     // Edge inserts are identity OR IGNORE: locally re-created rows win.
     keepOwnEdge: (e) => !stale.has(`${e.source}|${e.target}|${e.kind}|${e.line ?? ''}|${e.column ?? ''}`),
-    keepRef: (r) => !retried.has(r.name_tail),
+    keepRef: (r) =>
+      !retried.has(r.name_tail) &&
+      !(
+        hydrated.nixHydrated &&
+        r.language === 'nix' &&
+        r.reference_kind === 'references' &&
+        r.reference_name.startsWith('flake.')
+      ),
   });
   return files.length;
 }
