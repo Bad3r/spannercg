@@ -194,6 +194,8 @@ export class CodeGraph {
    * attach mode must refuse, and the stub's error says so.
    */
   private readonly attachMode: boolean;
+  /** false when projectRoot is only a display label (a repo served by name). */
+  private rootIsCheckout = true;
   private spannerStore: SpannerStore | null = null;
   /** Attach mode only: whether the §7 memory mirror is serving reads. */
   private mirrorEngaged = false;
@@ -538,9 +540,15 @@ export class CodeGraph {
    * an arbitrary repo's database directly, with no checkout on disk). The
    * `displayRoot` is a label used only for path relativization and search
    * ranking; it may point at a non-existent directory. Bodies come from the
-   * graph's stored content (E3 part 1), so no local files are needed.
+   * graph's stored content (E3 part 1), so no local files are needed. Pass
+   * `rootIsCheckout: false` when `displayRoot` is only a label, so files that
+   * happen to exist there are never served as the repo's source.
    */
-  static async openAttachedFromConfig(cfg: SpannerBackendConfig, displayRoot: string): Promise<CodeGraph> {
+  static async openAttachedFromConfig(
+    cfg: SpannerBackendConfig,
+    displayRoot: string,
+    opts: { rootIsCheckout?: boolean } = {},
+  ): Promise<CodeGraph> {
     const resolvedRoot = path.resolve(displayRoot);
     const store = SpannerStore.open(cfg);
     // Connectivity + provenance probe: one metadata read tells us the
@@ -559,6 +567,7 @@ export class CodeGraph {
       resolvedRoot,
       { store }
     );
+    instance.rootIsCheckout = opts.rootIsCheckout ?? true;
     // Exact-parity search index (search-shim.ts): start the background build
     // NOW so its one full-nodes fetch overlaps session startup — by the time
     // an agent's first search lands it is usually ready, and every
@@ -607,6 +616,12 @@ export class CodeGraph {
    */
   getProjectRoot(): string {
     return this.projectRoot;
+  }
+
+  /** The directory to read source files from, or null when the project root is
+   *  only a display label. */
+  getCheckoutRoot(): string | null {
+    return this.rootIsCheckout ? this.projectRoot : null;
   }
 
   // Full indexing and clear treat metadata as advisory. Incremental sync

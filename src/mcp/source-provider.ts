@@ -18,13 +18,16 @@
  * freshness so callers can word their output honestly.
  *
  * Resolution (per file, memoised per request):
- *   - local file present AND its bytes match the indexed content hash
- *       → 'fresh', body from disk (free, byte-identical);
+ *   - local file present AND its text matches the indexed content hash,
+ *     ignoring CRLF/LF differences, which leave line ranges intact
+ *       → 'fresh', body from disk;
  *   - local file present but DRIFTED from the index
- *       → 'drifted', body from the stored as-built content (index-consistent),
- *         falling back to the drifted disk bytes if nothing was stored;
+ *       → 'drifted', body from disk with untrustworthy indexed ranges. The
+ *         stored copy is never substituted: callers present bodies as the
+ *         current file, and an edit based on the old text would be wrong;
  *   - no local file
- *       → 'as-built', body from the stored content (null if none stored).
+ *       → 'as-built', body from the stored content (null if none stored),
+ *         flagged `missingFromCheckout` when a checkout does exist.
  *
  * A single Hybrid implementation degenerates correctly to the pure-local case
  * (no stored content → disk always wins) and the pure-remote case (no disk →
@@ -45,7 +48,7 @@ export interface ResolvedSource {
   text: string | null;
   /** How `text` relates to the indexed graph — drives honest wording. */
   freshness: Freshness;
-  /** true when the body came from local disk and matched the index. */
+  /** true when the body came from local disk. */
   fromDisk: boolean;
   /** Whether the indexed line ranges are trustworthy against `text`. FALSE
    *  only when `text` is the DRIFTED local disk copy (its ranges may point at
@@ -53,6 +56,10 @@ export interface ResolvedSource {
    *  (their ranges match the index by construction). Callers that slice by
    *  indexed line range must gate on this, not on `freshness`. */
   rangesTrustworthy: boolean;
+  /** true when a local checkout exists but this file could not be read from it
+   *  (deleted, renamed, on another branch, or unreadable), so `text` is only
+   *  the indexed copy. */
+  missingFromCheckout?: boolean;
 }
 
 export interface SourceProvider {
@@ -77,6 +84,14 @@ export interface SourceProviderDeps {
 
 function sha256(s: string): string {
   return createHash('sha256').update(s).digest('hex');
+}
+
+/** True when `text` hashes to `indexedHash` as is or under the other line
+ *  ending (a `core.autocrlf` checkout of a graph indexed elsewhere). */
+function sameContent(text: string, indexedHash: string): boolean {
+  if (sha256(text) === indexedHash) return true;
+  const lf = text.replace(/\r\n/g, '\n');
+  return sha256(lf) === indexedHash || sha256(lf.replace(/\n/g, '\r\n')) === indexedHash;
 }
 
 class HybridSource implements SourceProvider {
@@ -139,7 +154,13 @@ class HybridSource implements SourceProvider {
       }
       // No local bytes → serve the as-built stored body (may be null).
       if (diskText === null) {
-        return { text: await this.storedBody(relPath), freshness: 'as-built', fromDisk: false, rangesTrustworthy: true };
+        return {
+          text: await this.storedBody(relPath),
+          freshness: 'as-built',
+          fromDisk: false,
+          rangesTrustworthy: true,
+          missingFromCheckout: existsSync(root),
+        };
       }
 
       const rec = await this.deps.getFile(relPath).catch(() => null);
@@ -153,17 +174,11 @@ class HybridSource implements SourceProvider {
         const st = statSync(absPath);
         if (st.size === rec.size && Math.floor(st.mtimeMs) === Math.floor(rec.modifiedAt)) matches = true;
       } catch { /* fall through to hash */ }
-      if (!matches) matches = sha256(diskText) === rec.contentHash;
+      if (!matches) matches = sameContent(diskText, rec.contentHash);
       if (matches) return { text: diskText, freshness: 'fresh', fromDisk: true, rangesTrustworthy: true };
 
-      // Drifted: prefer the stored as-built body so the answer stays consistent
-      // with the graph (its ranges ARE trustworthy). Only when nothing was
-      // stored do we fall back to the drifted disk bytes — whose indexed line
-      // ranges are NOT trustworthy.
-      const stored = await this.storedBody(relPath);
-      return stored !== null
-        ? { text: stored, freshness: 'drifted', fromDisk: false, rangesTrustworthy: true }
-        : { text: diskText, freshness: 'drifted', fromDisk: false, rangesTrustworthy: false };
+      // Drifted: the disk bytes are the truth, but indexed ranges do not fit them.
+      return { text: diskText, freshness: 'drifted', fromDisk: true, rangesTrustworthy: false };
     }
 
     // No local checkout at all → as-built stored body.
@@ -181,12 +196,12 @@ class HybridSource implements SourceProvider {
 
 /** Build a per-request SourceProvider from a SpannerCG-like object. */
 export function createSourceProvider(cg: {
-  getProjectRoot(): string;
+  getCheckoutRoot(): string | null;
   getFile(relPath: string): Promise<FileRecord | null>;
   getStoredFileContents(paths: string[]): Promise<Map<string, string>>;
 }): SourceProvider {
   let root: string | null = null;
-  try { root = cg.getProjectRoot(); } catch { root = null; }
+  try { root = cg.getCheckoutRoot(); } catch { root = null; }
   return new HybridSource({
     projectRoot: root,
     getFile: (p) => cg.getFile(p),

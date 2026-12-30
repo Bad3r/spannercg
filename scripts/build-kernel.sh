@@ -92,3 +92,9 @@ mkdir -p "$DEST"
 rm -f "$DEST/codegraph-kernel.node"
 cp "$LIB" "$DEST/codegraph-kernel.node"
 echo "[kernel] staged $DEST/codegraph-kernel.node ($(du -h "$DEST/codegraph-kernel.node" | cut -f1))"
+
+# A running daemon keeps the old kernel loaded. Refresh the build id so new
+# clients do not attach to it.
+if [ -f "$ROOT/dist/build-id" ]; then
+  node "$ROOT/scripts/write-build-id.mjs"
+fi

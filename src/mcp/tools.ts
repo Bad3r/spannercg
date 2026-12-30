@@ -922,6 +922,29 @@ function extractQueryTokens(query: string): string[] {
   )].slice(0, 16);
 }
 
+/** Extract tokens that look like file paths or file names (`modules/a/b.nix`,
+ *  `./src/x.ts:12`, `/abs/checkout/src/x.ts`), relative to `projectRoot`. */
+export function extractQueryPaths(query: string, projectRoot: string): string[] {
+  const root = projectRoot.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
+  return [...new Set(
+    query.split(/[\s,;"'`<>]+/)
+      .map((t) => t.replace(/\\/g, '/').replace(/^\(+/, '').replace(/[.:!?)]+$/, '').replace(/:\d+(?:[-:]\d+)?$/, ''))
+      .map((t) => (t.startsWith(root) ? t.slice(root.length) : t).replace(/^(?:\.?\/)+/, ''))
+      .filter((t) => /(?:^|\/)[^/]+\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(t))
+  )].slice(0, 16);
+}
+
+/** True when a Nix node declares or sets the option path `token`, or one of
+ *  its descendants. Rejects the unrelated full-text hits findAllSymbols falls
+ *  back to when no node carries the path. */
+function isNixOptionHit(node: Node, token: string): boolean {
+  if (node.language !== 'nix' || !token.includes('.')) return false;
+  const bare = (s: string) => s.replace(/^(?:options|config)\./, '');
+  const name = bare(node.name);
+  const want = bare(token);
+  return name === want || name.startsWith(want + '.');
+}
+
 export class ToolHandler {
   // Cache of opened SpannerCG instances for cross-project queries
   private projectCache: Map<string, CodeGraph> = new Map();
@@ -1575,9 +1598,9 @@ export class ToolHandler {
   private async isFileStaleOnDisk(src: SourceProvider, relPath: string): Promise<boolean> {
     // "Stale for rendering" = the body we would slice has UNTRUSTWORTHY indexed
     // line ranges — true ONLY when the served text is the drifted local disk
-    // copy (no stored as-built body to fall back to). A fresh disk copy, and an
-    // as-built stored body (even when the local file drifted), both have
-    // trustworthy ranges, so they render normally. The SourceProvider memoises
+    // copy. A fresh disk copy, and the as-built stored body of a file that is
+    // not checked out, both have trustworthy ranges, so they render normally.
+    // The SourceProvider memoises
     // per request, so one response checking the same file in several sections
     // pays once (the role the old driftCache filled). Any failure resolves to
     // trustworthy inside the provider — a wrong "stale" needlessly forces Read.
@@ -3179,7 +3202,11 @@ export class ToolHandler {
     const budget: ExploreOutputBudget = await statsPromise;
     const maxFiles = clamp((args.maxFiles as number) || budget.defaultMaxFiles, 1, 20);
 
-    if (subgraph.nodes.size === 0) {
+    // Files the query names by path. Resolved before the empty check because a
+    // path-only query may match no symbol at all.
+    const namedPathNodes = await this.findFilesNamedInQuery(cg, query);
+
+    if (subgraph.nodes.size === 0 && namedPathNodes.length === 0) {
       return this.textResult(`No relevant code found for "${query}"`);
     }
 
@@ -3336,6 +3363,24 @@ export class ToolHandler {
         // spannercg_node's findSymbolMatches.) Qualified tokens keep findAllSymbols.
         const isQual = /[.\/]|::/.test(t);
         const raw = tierPrefetch?.get(t) ?? (isQual ? (await this.findAllSymbols(cg, t)).nodes : await cg.getNodesByName(t));
+        // Nix options are `variable` nodes, so the CALLABLE filter below would
+        // discard them. Order: declaration, exact writes, descendants. Body size
+        // says nothing about which one was asked for.
+        const optionHits = isQual ? raw.filter((n) => isNixOptionHit(n, t) && !isTestPath(n.filePath)) : [];
+        const optionDecls = isQual && !optionHits.some((n) => n.name === `options.${t.replace(/^(?:options|config)\./, '')}`)
+          ? await this.findIndirectNixDeclarations(cg, t, isTestPath)
+          : [];
+        if (optionHits.length > 0 || optionDecls.length > 0) {
+          const bare = t.replace(/^(?:options|config)\./, '');
+          const exact = optionHits.filter((n) => n.name.replace(/^(?:options|config)\./, '') === bare);
+          const picks = [...optionDecls, ...(exact.length > 0 ? exact : optionHits)].slice(0, 4);
+          for (const n of picks) {
+            if (!subgraph.nodes.has(n.id)) subgraph.nodes.set(n.id, n);
+            namedSeedIds.add(n.id);
+            tierSeedIds.add(n.id);
+          }
+          continue;
+        }
         let cands = raw
           .filter((n) => CALLABLE.has(n.kind) && !isTestPath(n.filePath))
           .sort((a, b) => (bodyLines(b) > 1 ? 1 : 0) - (bodyLines(a) > 1 ? 1 : 0) || bodyLines(b) - bodyLines(a));
@@ -3409,6 +3454,26 @@ export class ToolHandler {
         }
         for (const n of tierPicks) tierSeedIds.add(n.id);
       }
+    }
+
+    // Named files earn the same tier as named symbols. Their symbols join the
+    // subgraph too: a file too big to ship whole renders as symbol clusters,
+    // and the file node alone is an envelope that forms none.
+    const namedPathFiles = new Set<string>();
+    const NAMED_FILE_SYMBOL_CAP = 60;
+    const namedFileSymbolsDropped = new Map<string, Node[]>();
+    const namedFileSymbols = await Promise.all(namedPathNodes.map((n) => cg.getNodesInFile(n.filePath)));
+    for (const [i, fileNode] of namedPathNodes.entries()) {
+      namedPathFiles.add(fileNode.filePath);
+      subgraph.nodes.set(fileNode.id, fileNode);
+      namedSeedIds.add(fileNode.id);
+      tierSeedIds.add(fileNode.id);
+      const symbols = namedFileSymbols[i]!
+        .filter((n) => n.kind !== 'file' && n.kind !== 'import' && n.kind !== 'export')
+        .sort((a, b) => a.startLine - b.startLine);
+      for (const n of symbols.slice(0, NAMED_FILE_SYMBOL_CAP)) if (!subgraph.nodes.has(n.id)) subgraph.nodes.set(n.id, n);
+      const dropped = symbols.filter((n) => !subgraph.nodes.has(n.id));
+      if (dropped.length > 0) namedFileSymbolsDropped.set(fileNode.filePath, dropped);
     }
 
     // Step 2: Group nodes by file, score by relevance
@@ -3535,7 +3600,7 @@ export class ToolHandler {
     {
       const queryMentionsTests = /\b(test|tests|testing|spec|verify|verifies)\b/i.test(query);
       if (!queryMentionsTests) {
-        const nonLow = relevantFiles.filter(([p]) => !isLowValue(p));
+        const nonLow = relevantFiles.filter(([p]) => !isLowValue(p) || namedPathFiles.has(p));
         if (nonLow.length >= 2) {
           relevantFiles = nonLow;
         }
@@ -3886,7 +3951,7 @@ export class ToolHandler {
     // Recorded so the symbol-only and drift (#1474) passes below can rewrite
     // or append to this guarantee after the render loop finishes.
     const verbatimHeaderIdx = lines.length;
-    lines.push('> The code below is the **verbatim source** of these files, line-numbered and byte-for-byte identical to what the Read tool returns — from your working tree where it matches the index, and from the indexed as-built copy for files not checked out here. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.');
+    lines.push('> The code below is the **verbatim source** of these files, line-numbered and byte-for-byte identical to what the Read tool returns — from your working tree, or from the indexed as-built copy for files not checked out here. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.');
     lines.push('');
 
     let totalChars = lines.join('\n').length;
@@ -3919,7 +3984,7 @@ export class ToolHandler {
       if (!fileNecessary && totalChars > budget.maxOutputChars * 0.9) continue;
 
       // Body via the SourceProvider (E3 / task #54): local disk when checked
-      // out AND matching the index, the stored as-built copy otherwise. When
+      // out, the stored as-built copy otherwise. When
       // source is unavailable (e.g. a remote repo indexed with default opt-in
       // source storage off and no local checkout), degrade gracefully to a
       // symbol-and-signature outline so the agent still gets the structural answer.
@@ -3985,9 +4050,14 @@ export class ToolHandler {
       // Disk-drift gate (#1474): sliced render branches below index the body at
       // INDEXED line ranges, so gate on whether those ranges are trustworthy —
       // false ONLY when the body is the drifted local disk copy. A fresh disk
-      // copy and an as-built stored body (even if the local file drifted) both
-      // have trustworthy ranges and render normally.
+      // copy and an as-built stored body both have trustworthy ranges and
+      // render normally.
       const fileStale = !resolved.rangesTrustworthy;
+      // In the section header, not a trailing note: the output ceiling can cut
+      // the end of the response while this file's source survives.
+      const missingSuffix = resolved.missingFromCheckout
+        ? ' · ⚠ not in this checkout (deleted, renamed, on another branch, or unreadable) — source below is the indexed copy'
+        : '';
 
       // Adaptive sizing (SPANNERCG_ADAPTIVE_EXPLORE, default on): collapse a file
       // to a per-symbol view when it's a redundant member of a polymorphic family.
@@ -4009,7 +4079,8 @@ export class ToolHandler {
       // the file's other ~80 symbols + the redundant subclasses collapse to one line each.
       const spareNamed = group.nodes.some(n => flow.uniqueNamedNodeIds.has(n.id));
       const fileDefinesSuper = await definesPolymorphicSupertype(group.nodes);
-      const spared = spareNamed && !fileDefinesSuper;
+      // A file named by path was asked for as a whole, so it is always spared.
+      const spared = namedPathFiles.has(filePath) || (spareNamed && !fileDefinesSuper);
       const CALLABLE_BODY = new Set(['method', 'function', 'constructor', 'component']);
       const hasSpineNode = group.nodes.some(n => flow.pathNodeIds.has(n.id));
       // On-spine god-file: the flow path runs THROUGH this file, but it also holds
@@ -4099,7 +4170,7 @@ export class ToolHandler {
           const tag = bodyIds.size > 0
             ? 'focused (the methods you named in full, the rest as signatures — spannercg_explore a signature by name for its body; do NOT Read)'
             : 'skeleton (signatures only — spannercg_explore a name for its full body; do NOT Read)';
-          lines.push(fileSectionHeader(filePath, `${names} · ${tag}`), '', '```' + lang, skel.join('\n'), '```', '');
+          lines.push(fileSectionHeader(filePath, `${names} · ${tag}${missingSuffix}`), '', '```' + lang, skel.join('\n'), '```', '');
           totalChars += skel.join('\n').length + 120;
           renderedFilePaths.push(filePath);
           filesIncluded++;
@@ -4145,7 +4216,7 @@ export class ToolHandler {
         // numbered from 1) — only the index-derived symbol list / line refs to
         // it elsewhere in this response may be shifted (#1474). Flag that.
         const staleSuffix = fileStale ? ' · ⚠ changed since last index sync — source below is current; the symbol list may be outdated' : '';
-        const wholeHeader = fileSectionHeader(filePath, (omitted > 0 ? `${headerNames.join(', ')}, +${omitted} more` : headerNames.join(', ')) + staleSuffix);
+        const wholeHeader = fileSectionHeader(filePath, (omitted > 0 ? `${headerNames.join(', ')}, +${omitted} more` : headerNames.join(', ')) + staleSuffix + missingSuffix);
 
         if (!fileNecessary && totalChars + wholeSection.length + 200 > budget.maxOutputChars) {
           // Don't slice a whole file mid-method: an incidental file that doesn't
@@ -4415,9 +4486,16 @@ export class ToolHandler {
       // half a method is useless (the agent just Reads the rest for the other half),
       // which is the very fallback explore exists to prevent. A pathological file is
       // bounded by the per-file cluster SELECTION above + the total hard ceiling.
-      if (chosenIndices.size < clusters.length) {
+      // A dropped symbol can still be visible inside a cluster, as a method of a
+      // class rendered whole.
+      const symbolsDropped = (namedFileSymbolsDropped.get(filePath) ?? []).filter((n) =>
+        !clusters.some((c, i) => chosenIndices.has(i) && n.startLine >= c.start && n.startLine <= c.end)).length;
+      if (chosenIndices.size < clusters.length || symbolsDropped > 0) {
         anyFileTrimmed = true;
       }
+      const partialSuffix = symbolsDropped > 0
+        ? ` · ⚠ partial: ${symbolsDropped} more symbols in this file are not shown — spannercg_explore them by name`
+        : '';
 
       // Dedupe + cap the symbols list shown in the per-file header. Some
       // files (Session.swift in Alamofire) produced 3.4KB symbol lists
@@ -4436,7 +4514,7 @@ export class ToolHandler {
       const headerSuffix = omittedCount > 0
         ? `${headerSymbols.join(', ')}, +${omittedCount} more`
         : headerSymbols.join(', ');
-      const fileHeader = fileSectionHeader(filePath, headerSuffix);
+      const fileHeader = fileSectionHeader(filePath, headerSuffix + partialSuffix + missingSuffix);
 
       // The total cap bounds INCIDENTAL files only. A file that DEFINES a symbol
       // the agent named (or that's on the flow spine) renders even when the
@@ -4813,7 +4891,7 @@ export class ToolHandler {
     // stored as-built content otherwise (so a file that isn't on disk here
     // still reads). The provider applies the same validatePathWithinRoot
     // security chokepoint (#383/#527) around any disk read.
-    const content = await src.text(filePath);
+    const { text: content, missingFromCheckout } = await src.resolve(filePath);
     if (content === null) {
       const out = cg.isAttached()
         ? [`**${filePath}** — source code is not stored in Spanner for this repository (and no local checkout was found). ${depSummary}`, '']
@@ -4858,7 +4936,9 @@ export class ToolHandler {
     const shownEnd = start + numbered.length;
     const complete = offset === 1 && shownEnd >= total;
 
-    const out: string[] = [header, '', ...numbered];
+    const out: string[] = [header, ''];
+    if (missingFromCheckout) out.push('> ⚠ This file is not in this checkout (deleted, renamed, on another branch, or unreadable). The source shown is the indexed copy.', '');
+    out.push(...numbered);
     if (!complete) {
       out.push(
         '',
@@ -4908,7 +4988,11 @@ export class ToolHandler {
       }
     }
     const sourceNotStored = includeCode && !outline && !isConfigLeafNode(node) && code === null && cg.isAttached();
-    return this.formatNodeDetails(node, code, outline, { sourceNotStored }) + (await this.formatTrail(cg, node));
+    // Ahead of the body, which can be long enough for truncateOutput to cut.
+    const missingNote = includeCode && (await src.resolve(node.filePath)).missingFromCheckout
+      ? `> ⚠ \`${node.filePath}\` is not in this checkout (deleted, renamed, on another branch, or unreadable). Everything below is from the index.\n\n`
+      : '';
+    return missingNote + this.formatNodeDetails(node, code, outline, { sourceNotStored }) + (await this.formatTrail(cg, node));
   }
 
   // Whole-file fallback caps for a drifted file (#1474): small enough to fit
@@ -5527,6 +5611,57 @@ export class ToolHandler {
     );
     const note = `\n\n> **Note:** Aggregated results across ${ranked.length} symbols named "${symbol}": ${locations.join(', ')}`;
     return { nodes: ranked.map(r => r.node), note };
+  }
+
+  /**
+   * Declarations of a Nix option path that no `options.<path>` node carries: a
+   * group declared only through its children (`options.programs.git.enable` for
+   * `programs.git`), or an option nested in a declared parent
+   * (`options.programs.git = { enable = …; }` for `programs.git.enable`).
+   * Looked up directly because exact writes by hosts can fill findAllSymbols'
+   * cap. At most two, from different files.
+   */
+  private async findIndirectNixDeclarations(cg: CodeGraph, token: string, exclude: (p: string) => boolean): Promise<Node[]> {
+    if (!/^[a-z][\w'-]*(?:\.[\w'-]+)+$/.test(token)) return [];
+    const segments = token.replace(/^(?:options|config)\./, '').split('.');
+    if (segments.length < 2) return [];
+    const pick = (nodes: Node[]): Node[] => {
+      const byFile = new Map<string, Node>();
+      for (const n of nodes) {
+        if (n.language === 'nix' && !exclude(n.filePath) && !byFile.has(n.filePath)) byFile.set(n.filePath, n);
+      }
+      return [...byFile.values()].slice(0, 2);
+    };
+    const children = pick(await cg.getNodesByNamePrefix(`options.${segments.join('.')}.`, 50));
+    if (children.length > 0) return children;
+    // Nearest parent first. A lone top-level name (`programs`) is too broad.
+    for (let len = segments.length - 1; len >= 2; len--) {
+      const parents = pick(await cg.getNodesByName(`options.${segments.slice(0, len).join('.')}`));
+      if (parents.length > 0) return parents;
+    }
+    return [];
+  }
+
+  /**
+   * File nodes for the paths a query names. A partial path matches by suffix;
+   * a name shared by more than three files (`default.nix`) is too vague to
+   * act on. Config data files stay out: rendering one whole would expose
+   * values (#383).
+   */
+  private async findFilesNamedInQuery(cg: CodeGraph, query: string): Promise<Node[]> {
+    const MAX_AMBIGUOUS = 3;
+    const found = await Promise.all(
+      extractQueryPaths(query, cg.getProjectRoot()).map(async (p) => {
+        const files = (await cg.getNodesByName(p.slice(p.lastIndexOf('/') + 1)))
+          .filter((n) => n.kind === 'file' && !CONFIG_LEAF_LANGUAGES.has(n.language));
+        const exact = files.filter((n) => n.filePath === p);
+        if (exact.length > 0) return exact;
+        const partial = files.filter((n) => n.filePath.endsWith('/' + p));
+        return partial.length <= MAX_AMBIGUOUS ? partial : [];
+      }),
+    );
+    const byId = new Map(found.flat().map((n) => [n.id, n]));
+    return [...byId.values()];
   }
 
   /**

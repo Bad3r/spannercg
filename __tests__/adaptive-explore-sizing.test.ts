@@ -387,6 +387,14 @@ export class YamlCodec extends Codec {
     expect(codec, 'a non-named subclass body is elided to a signature').not.toContain('XML_BODY_MARKER');
   });
 
+  it('keeps a sibling full when the query names its file by path', async () => {
+    const result = await handler.execute('spannercg_explore', { query: `${QUERY} src/bridge-interceptor.ts`, maxFiles: 12 });
+    const text = result.content?.[0]?.text ?? '';
+    expect(text).toContain('**Flow (call path among the symbols you queried)');
+    expect(sectionFor(text, 'bridge-interceptor.ts')).toContain('BRIDGE_BODY_MARKER');
+    expect(sectionFor(text, 'cache-interceptor.ts')).toContain(SKELETON_MARK);
+  });
+
   it('naming a SHARED/polymorphic method does not spare the siblings (uniqueness-aware)', async () => {
     // `intercept` is implemented by every interceptor (5 defs) — a polymorphic name,
     // not a unique one. Naming it must NOT keep all five full (that floods the budget

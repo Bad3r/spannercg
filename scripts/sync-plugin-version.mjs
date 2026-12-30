@@ -27,13 +27,16 @@ const checkOnly = process.argv.includes('--check');
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const version = pkg.version;
 const pkgName = pkg.name;
+// Fork builds carry `+<fork>.<n>` metadata but are not on npm, so npx pins name
+// the published base release.
+const publishedVersion = String(version).split('+')[0];
 
 if (!version || typeof version !== 'string') {
   console.error('Error: missing "version" in package.json');
   process.exit(1);
 }
 
-const PIN_RE = new RegExp(`(${pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}@)\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?`, 'g');
+const PIN_RE = new RegExp(`(${pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}@)\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?`, 'g');
 
 const JSON_MANIFESTS_WITH_VERSION = [
   'plugin/plugin.json',
@@ -76,7 +79,7 @@ for (const relPath of JSON_MANIFESTS_WITH_VERSION) {
 }
 
 for (const relPath of FILES_WITH_NPX_PIN) {
-  updateFile(relPath, (raw) => raw.replace(PIN_RE, `$1${version}`));
+  updateFile(relPath, (raw) => raw.replace(PIN_RE, `$1${publishedVersion}`));
 }
 
 const rootLicense = fs.readFileSync(path.join(ROOT, 'LICENSE'), 'utf8');

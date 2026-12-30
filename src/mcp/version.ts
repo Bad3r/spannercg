@@ -7,12 +7,12 @@
  */
 
 /**
- * Resolved package version, computed once at module load.
+ * Resolved package and build versions, computed once at module load.
  *
- * The version string is the rendezvous datum between cooperating daemon and
- * proxy processes: the daemon advertises its version in the hello line, and
- * the proxy refuses to share IPC across a mismatch (falls back to direct
- * mode). Keeping the resolution in one place avoids drift between the CLI
+ * The build version is the rendezvous datum between cooperating daemon and
+ * proxy processes: the daemon advertises it in the hello line, and the proxy
+ * refuses to share IPC across a mismatch (falls back to direct mode). The
+ * package version alone is not enough, because successive commits share it. Keeping the resolution in one place avoids drift between the CLI
  * `--version` output (which reads `package.json` directly) and the daemon
  * handshake.
  *
@@ -41,4 +41,21 @@ function readPackageVersion(): string {
   return '0.0.0-unknown';
 }
 
+/** Append the build id as SemVer build metadata; unchanged without one. */
+export function withBuildId(version: string, buildId: string | null): string {
+  if (!buildId) return version;
+  return `${version}${version.includes('+') ? '.' : '+'}${buildId}`;
+}
+
+/** Digest written by scripts/write-build-id.mjs, or null for an unbuilt tree. */
+function readBuildId(): string | null {
+  try {
+    const raw = fs.readFileSync(path.join(__dirname, '..', '..', 'dist', 'build-id'), 'utf8').trim();
+    return /^[0-9a-f]{12}$/.test(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
 export const CodeGraphPackageVersion = readPackageVersion();
+export const CodeGraphBuildVersion = withBuildId(CodeGraphPackageVersion, readBuildId());

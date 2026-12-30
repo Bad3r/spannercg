@@ -28,7 +28,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { connectWithHello } from '../src/mcp/proxy';
-import { CodeGraphPackageVersion } from '../src/mcp/version';
+import { CodeGraphBuildVersion } from '../src/mcp/version';
 
 const cleanups: Array<() => void> = [];
 afterEach(() => {
@@ -53,7 +53,7 @@ async function fakeDaemon(version: string): Promise<{ sockPath: string; server: 
 
 describe('connectWithHello — socket is never left without an error listener (#974)', () => {
   it.runIf(process.platform !== 'win32')('returns a socket that has an error listener and never throws on error', async () => {
-    const { sockPath } = await fakeDaemon(CodeGraphPackageVersion);
+    const { sockPath } = await fakeDaemon(CodeGraphBuildVersion);
 
     const result = await connectWithHello(sockPath);
     expect(result).not.toBeNull();

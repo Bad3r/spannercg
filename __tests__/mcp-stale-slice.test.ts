@@ -211,6 +211,49 @@ describe('MCP stale-slice guard (#1474)', () => {
     }
   });
 
+  /** Serve every indexed body from "stored" content, as a storeSource graph does. */
+  function storeIndexedBodies(): void {
+    const stored = new Map(['src/big.ts', 'src/small.ts'].map((p) =>
+      [p, fs.readFileSync(path.join(fixtureDir, p), 'utf-8')] as const));
+    cgFixture.getStoredFileContents = async (paths) =>
+      new Map(paths.filter((p) => stored.has(p)).map((p) => [p, stored.get(p)!]));
+  }
+
+  it('a stored copy never hides local edits', async () => {
+    storeIndexedBodies();
+    const small = path.join(fixtureDir, 'src', 'small.ts');
+    fs.writeFileSync(small, fs.readFileSync(small, 'utf-8').replace('n * 2', 'n * 777'));
+    shiftBigFile();
+    const direct = new ToolHandler(cgFixture);
+
+    const smallText = getText(await direct.execute('spannercg_explore', { query: 'smallTarget' }));
+    expect(smallText).toContain('n * 777');
+    expect(smallText).not.toContain('n * 2;');
+    expect(smallText).toContain('Changed on disk after the last index sync: src/small.ts');
+
+    const bigText = getText(await direct.execute('spannercg_explore', { query: 'orchestrate handler3' }));
+    expect(bigText).toContain('changed on disk after the last index sync');
+    expect(bigText).not.toMatch(/-step\d-h\d/);
+
+    const nodeText = getText(await direct.execute('spannercg_node', { symbol: 'smallTarget', includeCode: true }));
+    expect(nodeText).toContain('n * 777');
+    expect(nodeText).not.toContain('n * 2;');
+  });
+
+  it('source of a file deleted from the checkout is labeled as the indexed copy', async () => {
+    storeIndexedBodies();
+    fs.unlinkSync(path.join(fixtureDir, 'src', 'small.ts'));
+    const direct = new ToolHandler(cgFixture);
+    const explore = getText(await direct.execute('spannercg_explore', { query: 'smallTarget' }));
+    expect(explore).toContain('n * 2');
+    expect(explore).toMatch(/^\*\*`src\/small\.ts`\*\* — .*⚠ not in this checkout/m);
+    const symbol = getText(await direct.execute('spannercg_node', { symbol: 'smallTarget', includeCode: true }));
+    expect(symbol.indexOf('is not in this checkout')).toBeGreaterThan(-1);
+    expect(symbol.indexOf('is not in this checkout')).toBeLessThan(symbol.indexOf('n * 2'));
+    const view = getText(await direct.execute('spannercg_node', { file: 'src/small.ts' }));
+    expect(view).toContain('This file is not in this checkout');
+  });
+
   it('the guard also fires on the default project when no watcher is running', async () => {
     shiftBigFile();
     const direct = new ToolHandler(cgFixture);
