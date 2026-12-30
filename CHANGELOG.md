@@ -17,6 +17,8 @@ and adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixes
 
+- `spannercg_explore` and `spannercg_node` no longer show the indexed copy of a file that changed on disk. A small changed file is shown whole and current, a large one is omitted with a note to read it, and a file missing from the checkout is labeled as the indexed copy. Previously a graph with stored source returned the old code with no warning.
+
 - A client no longer attaches to a daemon from a different build that has the same package version. The handshake now includes a digest of the compiled output. The fork also has its own version, `0.1.19+bad3r.1`; the `npx` pins in the plugin files keep naming the published release.
 
 - Fixed `sync --no-local-state` deleting symbols and edges of files that did not change. The push replaces a file's remote rows with the scratch copy, and the scratch held only part of a file that was pushed for a reason other than new content. Such files are now completed first: a file whose SCIP document changed is pulled whole before the overlay runs, a re-bound file also keeps its edges to and from untouched files and its retry rows, and rows written by another SpannerCG version are re-extracted. A graph already damaged by an earlier sync needs one rebuild (`spannercg drop-repo` + `spannercg index`).

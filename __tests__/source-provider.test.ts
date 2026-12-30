@@ -61,7 +61,7 @@ describe('SourceProvider resolution matrix', () => {
     expect(r.text).toBe(body);
   });
 
-  it('local drifted from index → drifted, serves STORED as-built body', async () => {
+  it('local drifted from index → drifted, serves the DISK body even when a stored copy exists', async () => {
     const indexedBody = 'export const a = 1;\n';
     const driftedDisk = 'export const a = 999;\n';
     fs.writeFileSync(path.join(dir, 'a.ts'), driftedDisk); // disk differs from index
@@ -72,12 +72,12 @@ describe('SourceProvider resolution matrix', () => {
     }));
     const r = await src.resolve('a.ts');
     expect(r.freshness).toBe('drifted');
-    expect(r.fromDisk).toBe(false);
-    expect(r.text).toBe(indexedBody); // the as-built copy, NOT the drifted disk bytes
-    expect(r.rangesTrustworthy).toBe(true); // as-built ranges match the index
+    expect(r.fromDisk).toBe(true);
+    expect(r.text).toBe(driftedDisk);
+    expect(r.rangesTrustworthy).toBe(false); // indexed ranges do not fit the disk bytes
   });
 
-  it('local drifted + NO stored body → drifted, falls back to disk bytes', async () => {
+  it('local drifted + NO stored body → drifted, serves disk bytes', async () => {
     const indexedBody = 'export const a = 1;\n';
     const driftedDisk = 'export const a = 999;\n';
     fs.writeFileSync(path.join(dir, 'a.ts'), driftedDisk);
@@ -85,7 +85,7 @@ describe('SourceProvider resolution matrix', () => {
     const src = makeSourceProvider(deps({ getFile: async () => rec })); // no stored content
     const r = await src.resolve('a.ts');
     expect(r.freshness).toBe('drifted');
-    expect(r.text).toBe(driftedDisk); // best effort when nothing was stored
+    expect(r.text).toBe(driftedDisk);
     expect(r.rangesTrustworthy).toBe(false); // drifted disk bytes — ranges NOT trustworthy
   });
 
@@ -100,6 +100,17 @@ describe('SourceProvider resolution matrix', () => {
     expect(r.freshness).toBe('as-built');
     expect(r.fromDisk).toBe(false);
     expect(r.text).toBe(body);
+    expect(r.missingFromCheckout).toBe(true); // the checkout exists, the file does not
+  });
+
+  it('display root that does not exist (repo served by name) → not flagged missing', async () => {
+    const src = makeSourceProvider(deps({
+      projectRoot: path.join(dir, 'no-such-checkout'),
+      getStoredContents: async () => new Map([['x.ts', 'const x = 1;\n']]),
+    }));
+    const r = await src.resolve('x.ts');
+    expect(r.text).toBe('const x = 1;\n');
+    expect(r.missingFromCheckout).toBe(false);
   });
 
   it('no local file + no stored body → as-built, text null (honest absence)', async () => {

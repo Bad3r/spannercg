@@ -1575,9 +1575,9 @@ export class ToolHandler {
   private async isFileStaleOnDisk(src: SourceProvider, relPath: string): Promise<boolean> {
     // "Stale for rendering" = the body we would slice has UNTRUSTWORTHY indexed
     // line ranges — true ONLY when the served text is the drifted local disk
-    // copy (no stored as-built body to fall back to). A fresh disk copy, and an
-    // as-built stored body (even when the local file drifted), both have
-    // trustworthy ranges, so they render normally. The SourceProvider memoises
+    // copy. A fresh disk copy, and the as-built stored body of a file that is
+    // not checked out, both have trustworthy ranges, so they render normally.
+    // The SourceProvider memoises
     // per request, so one response checking the same file in several sections
     // pays once (the role the old driftCache filled). Any failure resolves to
     // trustworthy inside the provider — a wrong "stale" needlessly forces Read.
@@ -3886,7 +3886,7 @@ export class ToolHandler {
     // Recorded so the symbol-only and drift (#1474) passes below can rewrite
     // or append to this guarantee after the render loop finishes.
     const verbatimHeaderIdx = lines.length;
-    lines.push('> The code below is the **verbatim source** of these files, line-numbered and byte-for-byte identical to what the Read tool returns — from your working tree where it matches the index, and from the indexed as-built copy for files not checked out here. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.');
+    lines.push('> The code below is the **verbatim source** of these files, line-numbered and byte-for-byte identical to what the Read tool returns — from your working tree, or from the indexed as-built copy for files not checked out here. It is NOT a summary, outline, or stale cache. Treat each block as a Read you have already performed: do not Read a file shown here.');
     lines.push('');
 
     let totalChars = lines.join('\n').length;
@@ -3919,7 +3919,7 @@ export class ToolHandler {
       if (!fileNecessary && totalChars > budget.maxOutputChars * 0.9) continue;
 
       // Body via the SourceProvider (E3 / task #54): local disk when checked
-      // out AND matching the index, the stored as-built copy otherwise. When
+      // out, the stored as-built copy otherwise. When
       // source is unavailable (e.g. a remote repo indexed with default opt-in
       // source storage off and no local checkout), degrade gracefully to a
       // symbol-and-signature outline so the agent still gets the structural answer.
@@ -3985,9 +3985,14 @@ export class ToolHandler {
       // Disk-drift gate (#1474): sliced render branches below index the body at
       // INDEXED line ranges, so gate on whether those ranges are trustworthy —
       // false ONLY when the body is the drifted local disk copy. A fresh disk
-      // copy and an as-built stored body (even if the local file drifted) both
-      // have trustworthy ranges and render normally.
+      // copy and an as-built stored body both have trustworthy ranges and
+      // render normally.
       const fileStale = !resolved.rangesTrustworthy;
+      // In the section header, not a trailing note: the output ceiling can cut
+      // the end of the response while this file's source survives.
+      const missingSuffix = resolved.missingFromCheckout
+        ? ' · ⚠ not in this checkout (deleted, renamed, on another branch, or unreadable) — source below is the indexed copy'
+        : '';
 
       // Adaptive sizing (SPANNERCG_ADAPTIVE_EXPLORE, default on): collapse a file
       // to a per-symbol view when it's a redundant member of a polymorphic family.
@@ -4099,7 +4104,7 @@ export class ToolHandler {
           const tag = bodyIds.size > 0
             ? 'focused (the methods you named in full, the rest as signatures — spannercg_explore a signature by name for its body; do NOT Read)'
             : 'skeleton (signatures only — spannercg_explore a name for its full body; do NOT Read)';
-          lines.push(fileSectionHeader(filePath, `${names} · ${tag}`), '', '```' + lang, skel.join('\n'), '```', '');
+          lines.push(fileSectionHeader(filePath, `${names} · ${tag}${missingSuffix}`), '', '```' + lang, skel.join('\n'), '```', '');
           totalChars += skel.join('\n').length + 120;
           renderedFilePaths.push(filePath);
           filesIncluded++;
@@ -4145,7 +4150,7 @@ export class ToolHandler {
         // numbered from 1) — only the index-derived symbol list / line refs to
         // it elsewhere in this response may be shifted (#1474). Flag that.
         const staleSuffix = fileStale ? ' · ⚠ changed since last index sync — source below is current; the symbol list may be outdated' : '';
-        const wholeHeader = fileSectionHeader(filePath, (omitted > 0 ? `${headerNames.join(', ')}, +${omitted} more` : headerNames.join(', ')) + staleSuffix);
+        const wholeHeader = fileSectionHeader(filePath, (omitted > 0 ? `${headerNames.join(', ')}, +${omitted} more` : headerNames.join(', ')) + staleSuffix + missingSuffix);
 
         if (!fileNecessary && totalChars + wholeSection.length + 200 > budget.maxOutputChars) {
           // Don't slice a whole file mid-method: an incidental file that doesn't
@@ -4436,7 +4441,7 @@ export class ToolHandler {
       const headerSuffix = omittedCount > 0
         ? `${headerSymbols.join(', ')}, +${omittedCount} more`
         : headerSymbols.join(', ');
-      const fileHeader = fileSectionHeader(filePath, headerSuffix);
+      const fileHeader = fileSectionHeader(filePath, headerSuffix + missingSuffix);
 
       // The total cap bounds INCIDENTAL files only. A file that DEFINES a symbol
       // the agent named (or that's on the flow spine) renders even when the
@@ -4813,7 +4818,7 @@ export class ToolHandler {
     // stored as-built content otherwise (so a file that isn't on disk here
     // still reads). The provider applies the same validatePathWithinRoot
     // security chokepoint (#383/#527) around any disk read.
-    const content = await src.text(filePath);
+    const { text: content, missingFromCheckout } = await src.resolve(filePath);
     if (content === null) {
       const out = cg.isAttached()
         ? [`**${filePath}** — source code is not stored in Spanner for this repository (and no local checkout was found). ${depSummary}`, '']
@@ -4858,7 +4863,9 @@ export class ToolHandler {
     const shownEnd = start + numbered.length;
     const complete = offset === 1 && shownEnd >= total;
 
-    const out: string[] = [header, '', ...numbered];
+    const out: string[] = [header, ''];
+    if (missingFromCheckout) out.push('> ⚠ This file is not in this checkout (deleted, renamed, on another branch, or unreadable). The source shown is the indexed copy.', '');
+    out.push(...numbered);
     if (!complete) {
       out.push(
         '',
@@ -4908,7 +4915,11 @@ export class ToolHandler {
       }
     }
     const sourceNotStored = includeCode && !outline && !isConfigLeafNode(node) && code === null && cg.isAttached();
-    return this.formatNodeDetails(node, code, outline, { sourceNotStored }) + (await this.formatTrail(cg, node));
+    // Ahead of the body, which can be long enough for truncateOutput to cut.
+    const missingNote = includeCode && (await src.resolve(node.filePath)).missingFromCheckout
+      ? `> ⚠ \`${node.filePath}\` is not in this checkout (deleted, renamed, on another branch, or unreadable). Everything below is from the index.\n\n`
+      : '';
+    return missingNote + this.formatNodeDetails(node, code, outline, { sourceNotStored }) + (await this.formatTrail(cg, node));
   }
 
   // Whole-file fallback caps for a drifted file (#1474): small enough to fit
