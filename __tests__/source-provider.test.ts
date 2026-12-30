@@ -19,7 +19,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
-import { makeSourceProvider, type SourceProviderDeps } from '../src/mcp/source-provider';
+import { createSourceProvider, makeSourceProvider, type SourceProviderDeps } from '../src/mcp/source-provider';
 import type { FileRecord } from '../src/types';
 
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
@@ -75,6 +75,29 @@ describe('SourceProvider resolution matrix', () => {
     expect(r.fromDisk).toBe(true);
     expect(r.text).toBe(driftedDisk);
     expect(r.rangesTrustworthy).toBe(false); // indexed ranges do not fit the disk bytes
+  });
+
+  it('line endings alone do not count as drift, in either direction', async () => {
+    const lf = 'export const a = 1;\nexport const b = 2;\n';
+    const crlf = lf.replace(/\n/g, '\r\n');
+    for (const [disk, indexed] of [[crlf, lf], [lf, crlf]] as const) {
+      fs.writeFileSync(path.join(dir, 'a.ts'), disk);
+      const rec = fileRecord('a.ts', indexed, Date.now() - 100000);
+      const r = await makeSourceProvider(deps({ getFile: async () => rec })).resolve('a.ts');
+      expect(r.freshness).toBe('fresh');
+      expect(r.rangesTrustworthy).toBe(true);
+      expect(r.text).toBe(disk);
+    }
+  });
+
+  it('a display-only root is never read, even when a file exists there', async () => {
+    fs.writeFileSync(path.join(dir, 'a.ts'), 'planted\n');
+    const src = createSourceProvider({
+      getCheckoutRoot: () => null,
+      getFile: async () => fileRecord('a.ts', 'real\n', Date.now()),
+      getStoredFileContents: async () => new Map([['a.ts', 'real\n']]),
+    });
+    expect(await src.resolve('a.ts')).toMatchObject({ text: 'real\n', fromDisk: false, freshness: 'as-built' });
   });
 
   it('local drifted + NO stored body → drifted, serves disk bytes', async () => {

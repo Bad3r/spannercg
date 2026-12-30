@@ -219,6 +219,21 @@ describe('RepoRouter handle freshness, single-flight deduplication, and Omni lab
     defaultTtlRouter.closeAll();
   });
 
+  it('opens a repo by name without treating the temp-dir label as a checkout', async () => {
+    const opened = vi.spyOn(CodeGraph, 'openAttachedFromConfig')
+      .mockResolvedValue({ destroy: () => {} } as unknown as CodeGraph);
+    try {
+      const router = new RepoRouter(
+        { backend: 'omni', instance: 'default', database: 'codegraph-registry', endpoint: 'localhost:15000' },
+      );
+      await router.open(repo('acme/service-a'));
+      expect(opened.mock.calls[0]![2]).toEqual({ rootIsCheckout: false });
+      router.closeAll();
+    } finally {
+      opened.mockRestore();
+    }
+  });
+
   it('deduplicates concurrent open(repo) calls via single-flight promise', async () => {
     let openCalls = 0;
     const router = new RepoRouter(

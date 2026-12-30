@@ -270,7 +270,10 @@ export class RepoRouter {
     const p = (async () => {
       const cg = this.deps?.openGraph
         ? await this.deps.openGraph(cfg, displayRoot)
-        : await (await import('../index')).CodeGraph.openAttachedFromConfig(cfg, displayRoot);
+        : await (await import('../index')).CodeGraph.openAttachedFromConfig(cfg, displayRoot, {
+            // The label sits in the shared temp dir, where any local user can plant files.
+            rootIsCheckout: false,
+          });
       if (this.closed) {
         try { cg.destroy(); } catch { /* best effort */ }
         return cg;

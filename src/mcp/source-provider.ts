@@ -18,8 +18,9 @@
  * freshness so callers can word their output honestly.
  *
  * Resolution (per file, memoised per request):
- *   - local file present AND its bytes match the indexed content hash
- *       → 'fresh', body from disk (free, byte-identical);
+ *   - local file present AND its text matches the indexed content hash,
+ *     ignoring CRLF/LF differences, which leave line ranges intact
+ *       → 'fresh', body from disk;
  *   - local file present but DRIFTED from the index
  *       → 'drifted', body from disk with untrustworthy indexed ranges. The
  *         stored copy is never substituted: callers present bodies as the
@@ -83,6 +84,14 @@ export interface SourceProviderDeps {
 
 function sha256(s: string): string {
   return createHash('sha256').update(s).digest('hex');
+}
+
+/** True when `text` hashes to `indexedHash` as is or under the other line
+ *  ending (a `core.autocrlf` checkout of a graph indexed elsewhere). */
+function sameContent(text: string, indexedHash: string): boolean {
+  if (sha256(text) === indexedHash) return true;
+  const lf = text.replace(/\r\n/g, '\n');
+  return sha256(lf) === indexedHash || sha256(lf.replace(/\n/g, '\r\n')) === indexedHash;
 }
 
 class HybridSource implements SourceProvider {
@@ -150,7 +159,6 @@ class HybridSource implements SourceProvider {
           freshness: 'as-built',
           fromDisk: false,
           rangesTrustworthy: true,
-          // A repo served by name has a display root that does not exist on disk.
           missingFromCheckout: existsSync(root),
         };
       }
@@ -166,7 +174,7 @@ class HybridSource implements SourceProvider {
         const st = statSync(absPath);
         if (st.size === rec.size && Math.floor(st.mtimeMs) === Math.floor(rec.modifiedAt)) matches = true;
       } catch { /* fall through to hash */ }
-      if (!matches) matches = sha256(diskText) === rec.contentHash;
+      if (!matches) matches = sameContent(diskText, rec.contentHash);
       if (matches) return { text: diskText, freshness: 'fresh', fromDisk: true, rangesTrustworthy: true };
 
       // Drifted: the disk bytes are the truth, but indexed ranges do not fit them.
@@ -188,12 +196,12 @@ class HybridSource implements SourceProvider {
 
 /** Build a per-request SourceProvider from a SpannerCG-like object. */
 export function createSourceProvider(cg: {
-  getProjectRoot(): string;
+  getCheckoutRoot(): string | null;
   getFile(relPath: string): Promise<FileRecord | null>;
   getStoredFileContents(paths: string[]): Promise<Map<string, string>>;
 }): SourceProvider {
   let root: string | null = null;
-  try { root = cg.getProjectRoot(); } catch { root = null; }
+  try { root = cg.getCheckoutRoot(); } catch { root = null; }
   return new HybridSource({
     projectRoot: root,
     getFile: (p) => cg.getFile(p),
