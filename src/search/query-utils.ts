@@ -367,6 +367,26 @@ export function nameMatchBonus(nodeName: string, query: string): number {
   // Exact match: query exactly equals the node name
   if (nameLower === queryLower) return 80;
 
+  // Nix option declaration convention: a dotted query `programs.foo.bar` (or
+  // `config.programs.foo.bar`) maps to its declaration hub `options.programs.foo.bar`.
+  if (queryLower.includes('.')) {
+    const bareQuery = queryLower.replace(/^(?:options|config)\./, '');
+    const optPrefix = `options.${bareQuery}`;
+    if (nameLower === optPrefix) return 85;
+    if (queryTokens.length > 1) {
+      const matchedOptToken = queryTokens.some((t) => {
+        if (!t.includes('.')) return false;
+        const bareT = t.replace(/^(?:options|config)\./, '');
+        return nameLower === `options.${bareT}`;
+      });
+      if (matchedOptToken) return 55;
+    }
+    if (nameLower.startsWith(`${optPrefix}.`)) {
+      const ratio = bareQuery.length / (nameLower.length - 'options.'.length);
+      return Math.round(10 + 30 * ratio);
+    }
+  }
+
   // Exact match on a query token: "CacheBuilder build" and node name is "build"
   if (queryTokens.length > 1 && queryTokens.includes(nameLower)) return 60;
 

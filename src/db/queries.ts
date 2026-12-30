@@ -1412,7 +1412,15 @@ export class QueryBuilder {
       const existingIds = new Set(results.map(r => r.node.id));
       const maxFtsScore = Math.max(...results.map(r => r.score));
       const terms = query.split(/\s+/).filter(t => t.length >= 2);
+      const exactCandidates: string[] = [];
       for (const term of terms) {
+        exactCandidates.push(term);
+        if (/^[a-z][\w'-]*(?:\.[\w'-]+)+$/.test(term)) {
+          const bare = term.replace(/^(?:options|config)\./, '');
+          exactCandidates.push(`options.${bare}`, bare);
+        }
+      }
+      for (const term of new Set(exactCandidates)) {
         let sql = 'SELECT * FROM nodes WHERE name = ? COLLATE NOCASE';
         const params: (string | number)[] = [term];
         if (kinds && kinds.length > 0) {
@@ -2466,6 +2474,22 @@ export class QueryBuilder {
       filePath: row.file_path,
       language: row.language as Language,
       rowId: row.id,
+    }));
+  }
+
+  /**
+   * Unresolved Nix `flake.*` module/lib references for Dendritic cross-file
+   * edge synthesis (`nix-flake-module`).
+   */
+  getNixFlakeRefs(): Array<{ fromNodeId: string; referenceName: string; line: number; filePath: string }> {
+    const rows = this.db.prepare(
+      "SELECT from_node_id, reference_name, line, file_path FROM unresolved_refs WHERE language = 'nix' AND reference_kind = 'references' AND reference_name LIKE 'flake.%'"
+    ).all() as Array<{ from_node_id: string; reference_name: string; line: number; file_path: string }>;
+    return rows.map((row) => ({
+      fromNodeId: row.from_node_id,
+      referenceName: row.reference_name,
+      line: row.line,
+      filePath: row.file_path,
     }));
   }
 

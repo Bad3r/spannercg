@@ -3305,7 +3305,7 @@ function erlangArityAt(src: string, openIdx: number): number {
  * Both declaration spellings register: flat (`options.a.b = ...`) by name, and
  * nested (`options = { a.b = ...; }`) by line-span containment.
  */
-function nixLeadingPlainSegments(name: string): string[] {
+function parseNixStaticSegments(name: string): { segs: string[]; complete: boolean } {
   const segs: string[] = [];
   let i = 0;
   const n = name.length;
@@ -3320,32 +3320,44 @@ function nixLeadingPlainSegments(name: string): string[] {
         if (name[j] === '\\') j++;
         j++;
       }
-      if (j >= n) return segs; // unterminated — stop at the static head
+      if (j >= n) return { segs, complete: false }; // unterminated — stop at the static head
       const tok = name.slice(i, j + 1);
-      if (tok.includes('${')) return segs; // interpolated → dynamic → stop
+      if (tok.includes('${')) return { segs, complete: false }; // interpolated → dynamic → stop
       segs.push(tok);
       i = j + 1;
       if (i >= n) break;
-      if (name[i] !== '.') return segs;
+      if (name[i] !== '.') return { segs, complete: false };
       i++;
       continue;
     }
     let j = i;
     while (j < n && name[j] !== '.') {
-      if (name[j] === '"' || (name[j] === '$' && name[j + 1] === '{')) return segs;
+      if (name[j] === '"' || (name[j] === '$' && name[j + 1] === '{')) return { segs, complete: false };
       j++;
     }
     const seg = name.slice(i, j);
-    if (!/^[A-Za-z_][A-Za-z0-9_'-]*$/.test(seg)) return segs;
+    if (!/^[A-Za-z_][A-Za-z0-9_'-]*$/.test(seg)) return { segs, complete: false };
     segs.push(seg);
     i = j + 1;
   }
-  return segs;
+  return { segs, complete: i >= n };
+}
+
+function nixLeadingPlainSegments(name: string): string[] {
+  return parseNixStaticSegments(name).segs;
 }
 
 async function nixOptionPathEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
   let scanned255 = 0;
-  type Rec = { id: string; filePath: string; startLine: number; endLine: number; segs: string[] };
+  type Rec = {
+    id: string;
+    filePath: string;
+    kind: NodeKind;
+    startLine: number;
+    endLine: number;
+    segs: string[];
+    complete: boolean;
+  };
 
   // One streaming pass over nix bindings (variables + the odd function-valued
   // option); memory stays O(bindings-kept), not O(all nodes) (#610).
@@ -3356,14 +3368,16 @@ async function nixOptionPathEdges(queries: QueryBuilder, onYield: MaybeYield): P
       if ((++scanned255 & 63) === 0) await onYield();
       if ((++scanned & 0x3fff) === 0 && onYield) await onYield();
       if (node.language !== 'nix') continue;
-      const segs = nixLeadingPlainSegments(node.name);
+      const { segs, complete } = parseNixStaticSegments(node.name);
       if (segs.length === 0) continue;
       const rec: Rec = {
         id: node.id,
         filePath: node.filePath,
+        kind: node.kind,
         startLine: node.startLine,
         endLine: node.endLine,
         segs,
+        complete,
       };
       const arr = byFile.get(node.filePath);
       if (arr) arr.push(rec);
@@ -3371,16 +3385,11 @@ async function nixOptionPathEdges(queries: QueryBuilder, onYield: MaybeYield): P
     }
   }
 
-  // Per file: walk bindings outermost-first with a stack of active option
-  // spans, composing nested declaration paths (`options = { services.foo = {
-  // enable = mkOption ...; }; }` registers services.foo AND services.foo.enable).
-  // An `options` binding nested inside another option span is a SUBMODULE's
-  // own namespace (`attrsOf (submodule { options = ...; })`) — its internals
-  // are not globally addressable, so the sentinel blocks registration below it
-  // while still excluding the region from write candidates.
+  // Pass 1: register `options` declarations across all files and collect
+  // non-option records (sorted outermost-first per file) for Pass 2.
   const SUBMODULE = '\0submodule';
   const decls = new Map<string, Rec[]>();
-  const writes: Rec[] = [];
+  const writeRecsByFile: Rec[][] = [];
   const register = (path: string[], rec: Rec) => {
     if (path.length < 2 || path.includes(SUBMODULE)) return;
     const key = path.join('.');
@@ -3390,70 +3399,262 @@ async function nixOptionPathEdges(queries: QueryBuilder, onYield: MaybeYield): P
   };
   for (const recs of byFile.values()) {
     recs.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
-    const stack: Array<{ start: number; end: number; prefix: string[] }> = [];
+    const optStack: Array<{ start: number; end: number; prefix: string[] }> = [];
+    const fileWrites: Rec[] = [];
     for (const rec of recs) {
-      while (stack.length > 0 && stack[stack.length - 1]!.end < rec.startLine) stack.pop();
+      while (optStack.length > 0 && optStack[optStack.length - 1]!.end < rec.startLine) optStack.pop();
       // Strict containment at line granularity: a one-line nested binding is
-      // indistinguishable from its container, so it stays unclassified (rare
-      // in module code, where option blocks are multi-line).
+      // indistinguishable from its container, so it stays unclassified.
       const enclosing =
-        stack.length > 0 &&
-        rec.startLine >= stack[stack.length - 1]!.start &&
-        rec.endLine <= stack[stack.length - 1]!.end &&
-        !(rec.startLine === stack[stack.length - 1]!.start && rec.endLine === stack[stack.length - 1]!.end)
-          ? stack[stack.length - 1]!
+        optStack.length > 0 &&
+        rec.startLine >= optStack[optStack.length - 1]!.start &&
+        rec.endLine <= optStack[optStack.length - 1]!.end &&
+        !(rec.startLine === optStack[optStack.length - 1]!.start && rec.endLine === optStack[optStack.length - 1]!.end)
+          ? optStack[optStack.length - 1]!
           : null;
 
       if (rec.segs[0] === 'options') {
         const ownPath = rec.segs.slice(1); // [] for the bare `options = { ... }` spelling
         const prefix = enclosing ? [SUBMODULE] : ownPath;
         register(prefix, rec);
-        stack.push({ start: rec.startLine, end: rec.endLine, prefix });
+        optStack.push({ start: rec.startLine, end: rec.endLine, prefix });
         continue;
       }
       if (enclosing) {
         const composed = [...enclosing.prefix, ...rec.segs];
         register(composed, rec);
-        stack.push({ start: rec.startLine, end: rec.endLine, prefix: composed });
+        optStack.push({ start: rec.startLine, end: rec.endLine, prefix: composed });
         continue;
       }
-      if (rec.segs.length >= 2) {
-        writes.push(rec);
-      }
+      fileWrites.push(rec);
     }
+    if (fileWrites.length > 0) writeRecsByFile.push(fileWrites);
   }
-  if (decls.size === 0 || writes.length === 0) return [];
+  if (decls.size === 0 || writeRecsByFile.length === 0) return [];
 
-  const edges: Edge[] = [];
-  for (const w of writes) {
-    // `config.services.x = ...` spells the same write with an explicit prefix.
-    const segs = w.segs[0] === 'config' ? w.segs.slice(1) : w.segs;
-    if (segs.length < 2) continue;
-    // Longest prefix wins; an ambiguous longest match does NOT fall back to a
-    // shorter one (that would link `services.nginx.virtualHosts.x` to
-    // `options.services.nginx` when virtualHosts is the contested path).
+  // Pass 2: compose nested-attrset config writes outermost-first using the
+  // completed `decls` table so inner keys inside an already-matched option
+  // block don't emit redundant edges to the same parent declaration.
+  const matchLongestDecl = (segs: string[]): { len: number; target: Rec | null } => {
     for (let len = Math.min(segs.length, 6); len >= 2; len--) {
       const candidates = decls.get(segs.slice(0, len).join('.'));
       if (!candidates || candidates.length === 0) continue;
       const files = new Set(candidates.map((c) => c.filePath));
-      if (files.size === 1) {
-        const target = candidates[0]!;
-        if (target.id !== w.id) {
-          edges.push({
-            source: w.id,
-            target: target.id,
-            kind: 'references',
-            line: w.startLine,
-            provenance: 'heuristic',
-            metadata: {
-              synthesizedBy: 'nix-option-path',
-              optionPath: segs.slice(0, len).join('.'),
-              registeredAt: `${target.filePath}:${target.startLine}`,
-            },
-          });
+      return { len, target: files.size === 1 ? candidates[0]! : null };
+    }
+    return { len: 0, target: null };
+  };
+
+  const edges: Edge[] = [];
+  for (const fileWrites of writeRecsByFile) {
+    const writeStack: Array<{ start: number; end: number; prefix: string[] | null; matchedLen: number }> = [];
+    for (const rec of fileWrites) {
+      while (writeStack.length > 0 && writeStack[writeStack.length - 1]!.end < rec.startLine) writeStack.pop();
+      const top = writeStack[writeStack.length - 1];
+      const enclosing =
+        top &&
+        rec.startLine >= top.start &&
+        rec.endLine <= top.end &&
+        !(rec.startLine === top.start && rec.endLine === top.end)
+          ? top
+          : null;
+
+      if (rec.kind === 'function' || rec.segs[0] === 'flake' || !rec.complete) {
+        if (rec.kind === 'variable' && rec.segs.length >= 2) {
+          const segs = rec.segs[0] === 'config' ? rec.segs.slice(1) : rec.segs;
+          if (segs.length >= 2) {
+            const { len, target } = matchLongestDecl(segs);
+            if (target && target.id !== rec.id) {
+              edges.push({
+                source: rec.id,
+                target: target.id,
+                kind: 'references',
+                line: rec.startLine,
+                provenance: 'heuristic',
+                metadata: {
+                  synthesizedBy: 'nix-option-path',
+                  optionPath: segs.slice(0, len).join('.'),
+                  registeredAt: `${target.filePath}:${target.startLine}`,
+                },
+              });
+            }
+          }
+        }
+        // Barrier: inner bindings inside a module function body, `flake.*`, or
+        // dynamic attrset start a fresh prefix.
+        writeStack.push({ start: rec.startLine, end: rec.endLine, prefix: null, matchedLen: 0 });
+        continue;
+      }
+
+      const parentPrefix = enclosing?.prefix ?? [];
+      const parentMatchedLen = enclosing?.prefix ? enclosing.matchedLen : 0;
+      const ownSegs = parentPrefix.length === 0 && rec.segs[0] === 'config' ? rec.segs.slice(1) : rec.segs;
+      const composed = [...parentPrefix, ...ownSegs];
+      let matchedLen = parentMatchedLen;
+      if (composed.length >= 2) {
+        const { len, target } = matchLongestDecl(composed);
+        if (len > parentMatchedLen) {
+          matchedLen = len;
+          if (target && target.id !== rec.id) {
+            edges.push({
+              source: rec.id,
+              target: target.id,
+              kind: 'references',
+              line: rec.startLine,
+              provenance: 'heuristic',
+              metadata: {
+                synthesizedBy: 'nix-option-path',
+                optionPath: composed.slice(0, len).join('.'),
+                registeredAt: `${target.filePath}:${target.startLine}`,
+              },
+            });
+          }
         }
       }
-      break; // longest hit decides, matched or ambiguous
+      writeStack.push({ start: rec.startLine, end: rec.endLine, prefix: composed, matchedLen });
+    }
+  }
+  return edges;
+}
+
+const NIX_FLAKE_NAMESPACES = new Set([
+  'nixosModules',
+  'homeManagerModules',
+  'darwinModules',
+  'flakeModules',
+  'lib',
+]);
+
+/**
+ * Dendritic Nix cross-file `flake.*` module and lib wiring. Indexes flat
+ * (`flake.nixosModules.apps.spannercg = ...`) and nested (`flake = {
+ * nixosModules = { apps.spannercg = ...; }; }`) bindings under the five flake
+ * namespaces, then connects `select_expression` references emitted by the Nix
+ * extractor (`flake.*`, `config.flake.*`, `self.*`).
+ */
+async function nixFlakeModuleEdges(queries: QueryBuilder, onYield: MaybeYield): Promise<Edge[]> {
+  let scanned = 0;
+  type Rec = { id: string; filePath: string; kind: NodeKind; startLine: number; endLine: number; segs: string[]; complete: boolean };
+  const byFile = new Map<string, Rec[]>();
+  for (const kind of ['variable', 'function'] as NodeKind[]) {
+    for (const node of queries.iterateNodesByKind(kind)) {
+      if ((++scanned & 63) === 0) await onYield();
+      if (node.language !== 'nix') continue;
+      const { segs, complete } = parseNixStaticSegments(node.name);
+      if (segs.length === 0) continue;
+      const rec: Rec = {
+        id: node.id,
+        filePath: node.filePath,
+        kind: node.kind,
+        startLine: node.startLine,
+        endLine: node.endLine,
+        segs,
+        complete,
+      };
+      const arr = byFile.get(node.filePath);
+      if (arr) arr.push(rec);
+      else byFile.set(node.filePath, [rec]);
+    }
+  }
+
+  const decls = new Map<string, Rec[]>();
+  const aggregateDecls = new Map<string, Rec[]>();
+  const addTo = (map: Map<string, Rec[]>, key: string, rec: Rec) => {
+    const arr = map.get(key);
+    if (arr) arr.push(rec);
+    else map.set(key, [rec]);
+  };
+
+  for (const recs of byFile.values()) {
+    recs.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+    const stack: Array<{ start: number; end: number; prefix: string[] | null }> = [];
+    for (const rec of recs) {
+      while (stack.length > 0 && stack[stack.length - 1]!.end < rec.startLine) stack.pop();
+      const top = stack[stack.length - 1];
+      const enclosing =
+        top &&
+        rec.startLine >= top.start &&
+        rec.endLine <= top.end &&
+        !(rec.startLine === top.start && rec.endLine === top.end)
+          ? top
+          : null;
+
+      let composed: string[] | null = null;
+      if (enclosing?.prefix) {
+        composed = [...enclosing.prefix, ...rec.segs];
+      } else if (rec.segs[0] === 'flake') {
+        composed = rec.segs;
+      } else if (rec.segs[0] === 'config' && rec.segs[1] === 'flake') {
+        composed = rec.segs.slice(1);
+      }
+
+      if (composed && (composed.length === 1 || NIX_FLAKE_NAMESPACES.has(composed[1]!))) {
+        if (composed.length >= 3) {
+          addTo(decls, composed.join('.'), rec);
+          if (composed[composed.length - 1] === 'imports' && composed.length >= 4) {
+            addTo(aggregateDecls, composed.slice(0, -1).join('.'), rec);
+          }
+        }
+        // Stop composition at function boundaries so inner module bindings are
+        // never registered under `flake.*`.
+        stack.push({
+          start: rec.startLine,
+          end: rec.endLine,
+          prefix: rec.kind === 'function' || !rec.complete ? null : composed,
+        });
+      } else {
+        stack.push({ start: rec.startLine, end: rec.endLine, prefix: null });
+      }
+    }
+  }
+  if (decls.size === 0 && aggregateDecls.size === 0) return [];
+
+  const refs = queries.getNixFlakeRefs();
+  if (refs.length === 0) return [];
+
+  const edges: Edge[] = [];
+  const seen = new Set<string>();
+  const pushEdge = (source: string, target: Rec, line: number, flakePath: string) => {
+    if (target.id === source) return;
+    const dedup = `${source}|${target.id}|${line}`;
+    if (seen.has(dedup)) return;
+    seen.add(dedup);
+    edges.push({
+      source,
+      target: target.id,
+      kind: 'references',
+      line,
+      provenance: 'heuristic',
+      metadata: {
+        synthesizedBy: 'nix-flake-module',
+        flakePath,
+        registeredAt: `${target.filePath}:${target.startLine}`,
+      },
+    });
+  };
+
+  for (const ref of refs) {
+    const segs = nixLeadingPlainSegments(ref.referenceName);
+    for (let len = Math.min(segs.length, 8); len >= 3; len--) {
+      const key = segs.slice(0, len).join('.');
+      const exact = decls.get(key);
+      if (exact && exact.length > 0) {
+        const files = new Set(exact.map((c) => c.filePath));
+        if (files.size === 1) pushEdge(ref.fromNodeId, exact[0]!, ref.line, key);
+        break;
+      }
+      const agg = aggregateDecls.get(key);
+      if (agg && agg.length > 0) {
+        const firstByFile = new Map<string, Rec>();
+        for (const c of agg) if (!firstByFile.has(c.filePath)) firstByFile.set(c.filePath, c);
+        if (firstByFile.size >= 1 && firstByFile.size <= 30) {
+          for (const target of firstByFile.values()) {
+            if (target.filePath === ref.filePath) continue;
+            pushEdge(ref.fromNodeId, target, ref.line, key);
+          }
+        }
+        break;
+      }
     }
   }
   return edges;
@@ -3834,6 +4035,7 @@ export const SYNTH_PASSES: SynthPassDef[] = [
   },
   { name: 'goframeEdges', gate: (has) => has('go'), run: (_q, c, y) => goframeRouteEdges(c, y) },
   { name: 'nixOptionEdges', gate: (has) => has('nix'), run: (q, _c, y) => nixOptionPathEdges(q, y) },
+  { name: 'nixFlakeModuleEdges', gate: (has) => has('nix'), run: (q, _c, y) => nixFlakeModuleEdges(q, y) },
 ];
 
 /** Fixed non-registry steps: goMethodContains, goImplements, dedupe-merge, insertMergedEdges. */

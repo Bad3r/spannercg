@@ -2219,6 +2219,22 @@ export class ToolHandler {
         registeredAt,
       };
     }
+    if (m?.synthesizedBy === 'nix-option-path') {
+      const opt = m.optionPath ? `\`${String(m.optionPath)}\`` : 'an option';
+      return {
+        label: `Nix option ${opt} — module config write → declaration`,
+        compact: `nix option ${m.optionPath ? String(m.optionPath) : ''}${at}`,
+        registeredAt,
+      };
+    }
+    if (m?.synthesizedBy === 'nix-flake-module') {
+      const fp = m.flakePath ? `\`${String(m.flakePath)}\`` : 'a flake export';
+      return {
+        label: `Nix flake export ${fp} — cross-file Dendritic reference`,
+        compact: `nix flake ${m.flakePath ? String(m.flakePath) : ''}${at}`,
+        registeredAt,
+      };
+    }
     // Generic fallback for any other synthesizer (redux-thunk, gin-middleware-chain,
     // flutter-build, …): a synthesized hop must never read as a bare static `calls`.
     // It's a dynamic-dispatch bridge — label it as one and keep its wiring site.
@@ -2258,7 +2274,7 @@ export class ToolHandler {
       const tokens = [...new Set(
         query.split(/[\s,()[\]]+/)
           .map((t) => t.replace(FILE_EXT, '').trim())
-          .filter((t) => t.length >= 3 && /^[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*$/.test(t))
+          .filter((t) => t.length >= 3 && /^(?:[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*|[A-Za-z_$][\w$]*(?:-[\w$]+)*(?:\.[A-Za-z0-9_$][\w$]*(?:-[\w$]+)*)+)$/.test(t))
       )].slice(0, 16);
       if (tokens.length < 2) return EMPTY;
       // Pool of name SEGMENTS (Class + method from every token) used to
@@ -3203,7 +3219,7 @@ export class ToolHandler {
       const tokens = [...new Set(
         query.split(/[\s,()[\]]+/)
           .map((t) => t.replace(FILE_EXT, '').trim())
-          .filter((t) => t.length >= 3 && /^[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*$/.test(t))
+          .filter((t) => t.length >= 3 && /^(?:[A-Za-z_$][\w$]*(?:(?:::|\.)[\w$]+)*|[A-Za-z_$][\w$]*(?:-[\w$]+)*(?:\.[A-Za-z0-9_$][\w$]*(?:-[\w$]+)*)+)$/.test(t))
       )].slice(0, 16);
       // PascalCase tokens in the query are type/file disambiguators — when the
       // agent writes "DataRequest task validate", the `task`/`validate` it wants
@@ -5426,10 +5442,14 @@ export class ToolHandler {
     // capped prefix scan of write sites. Three index hits; non-nix graphs
     // fall straight through.
     if (/^[a-z][\w'-]*(?:\.[\w'-]+)+$/.test(symbol)) {
+      const bare = symbol.replace(/^(?:options|config)\./, '');
       const optionHits = [
-        ...(await cg.getNodesByName(`options.${symbol}`)),
-        ...(await cg.getNodesByName(symbol)),
-        ...(await cg.getNodesByNamePrefix(`${symbol}.`, 12)),
+        ...(await cg.getNodesByName(`options.${bare}`)),
+        ...(await cg.getNodesByNamePrefix(`options.${bare}.`, 6)),
+        ...(await cg.getNodesByName(bare)),
+        ...(await cg.getNodesByNamePrefix(`${bare}.`, 12)),
+        ...(await cg.getNodesByName(`config.${bare}`)),
+        ...(await cg.getNodesByNamePrefix(`config.${bare}.`, 6)),
       ].filter((n) => n.language === 'nix');
       if (optionHits.length > 0) {
         const seen = new Set<string>();

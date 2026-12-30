@@ -24,6 +24,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { CodeGraph } from '../src';
+import { ToolHandler } from '../src/mcp/tools';
 
 describe('nix-option-path synthesizer', () => {
   let dir: string;
@@ -273,5 +274,186 @@ describe('nix-option-path synthesizer', () => {
     const hit = edges.find((e) => e.source === 'launchd.agents.myapp');
     expect(hit).toBeDefined();
     expect(hit.optionPath).toBe('launchd.agents');
+  });
+
+  it('composes nested-attrset config writes without duplicating inner keys and barriers dynamic heads', async () => {
+    fs.writeFileSync(
+      path.join(dir, 'options.nix'),
+      `{ lib, ... }:
+{
+  options.programs.spannercg.extended = {
+    enable = lib.mkEnableOption "spannercg";
+  };
+  options.services.spannercgIndex = lib.mkOption {
+    type = lib.types.attrsOf (lib.types.anything);
+    default = {};
+  };
+  options.programs.gitMirror.enable = lib.mkEnableOption "gitMirror";
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'host.nix'),
+      `{ metaOwner, lib, ... }:
+{
+  config = lib.mkIf true {
+    programs = {
+      spannercg.extended = {
+        enable = true;
+      };
+    };
+    services.spannercgIndex = {
+      enable = true;
+      repositories.nixos = {
+        path = "/home/vx/nixos";
+      };
+    };
+    home-manager.users.\${metaOwner.username}.programs.gitMirror = {
+      enable = true;
+    };
+  };
+}
+`
+    );
+
+    const edges = await synthEdges(dir);
+    // Nested `programs -> spannercg.extended -> enable` hits the leaf declaration.
+    const enableHit = edges.find((e) => e.sf === 'host.nix' && e.optionPath === 'programs.spannercg.extended.enable');
+    expect(enableHit).toBeDefined();
+    expect(enableHit.target).toBe('enable');
+
+    // `services.spannercgIndex` matches once; inner `repositories.nixos` / `path` do not duplicate the edge.
+    const idxHits = edges.filter((e) => e.sf === 'host.nix' && e.optionPath === 'services.spannercgIndex');
+    expect(idxHits).toHaveLength(1);
+    expect(idxHits[0].source).toBe('services.spannercgIndex');
+
+    // Dynamic `${metaOwner.username}` sets a barrier so inner `enable` never links to `programs.gitMirror.enable`.
+    expect(edges.filter((e) => e.optionPath === 'programs.gitMirror.enable')).toEqual([]);
+  });
+
+  it('synthesizes Dendritic cross-file flake module and lib edges including aggregate imports', async () => {
+    fs.writeFileSync(
+      path.join(dir, 'spannercg-mod.nix'),
+      `_: {
+  flake.nixosModules.apps.spannercg = { lib, ... }: {
+    options.programs.spannercg.extended.enable = lib.mkEnableOption "spannercg";
+  };
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'agents-lib.nix'),
+      `_: {
+  flake = {
+    lib = {
+      agents.skills = {
+        spannercg = { name = "spannercg"; };
+      };
+    };
+  };
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'common-a.nix'),
+      `_: {
+  flake.nixosModules.hosts-common.imports = [ { a = 1; } ];
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'common-b.nix'),
+      `_: {
+  flake.nixosModules.hosts-common.imports = [ { b = 2; } ];
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'consumer.nix'),
+      `{ config, self, ... }:
+{
+  myMod = config.flake.nixosModules.apps.spannercg;
+  mySkill = config.flake.lib.agents.skills.spannercg;
+  common = self.nixosModules.hosts-common;
+}
+`
+    );
+
+    const cg = await CodeGraph.init(dir, { silent: true });
+    await cg.indexAll();
+    const db = (cg as any).db.db;
+    const flakeEdges = db
+      .prepare(
+        `SELECT s.file_path sf, t.name target, t.file_path tf,
+                json_extract(e.metadata,'$.flakePath') flakePath
+         FROM edges e JOIN nodes s ON s.id = e.source JOIN nodes t ON t.id = e.target
+         WHERE json_extract(e.metadata,'$.synthesizedBy') = 'nix-flake-module'`
+      )
+      .all() as Array<{ sf: string; target: string; tf: string; flakePath: string }>;
+    cg.destroy();
+
+    const modHit = flakeEdges.find((e) => e.sf === 'consumer.nix' && e.tf === 'spannercg-mod.nix');
+    expect(modHit).toBeDefined();
+    expect(modHit!.flakePath).toBe('flake.nixosModules.apps.spannercg');
+
+    const skillHit = flakeEdges.find((e) => e.sf === 'consumer.nix' && e.tf === 'agents-lib.nix');
+    expect(skillHit).toBeDefined();
+    expect(skillHit!.flakePath).toBe('flake.lib.agents.skills.spannercg');
+
+    const aggFiles = flakeEdges
+      .filter((e) => e.sf === 'consumer.nix' && e.flakePath === 'flake.nixosModules.hosts-common')
+      .map((e) => e.tf)
+      .sort();
+    expect(aggFiles).toEqual(['common-a.nix', 'common-b.nix']);
+  });
+
+  it('ranks dotted Nix option declarations ahead of writes in searchNodes and ToolHandler', async () => {
+    fs.writeFileSync(
+      path.join(dir, 'decl.nix'),
+      `{ lib, ... }:
+{
+  options.programs.spannercg.extended = lib.mkOption { default = {}; };
+  options.localMirrors.enable = lib.mkEnableOption "mirrors";
+  options.programs.scip-python.extended = lib.mkOption { default = {}; };
+}
+`
+    );
+    fs.writeFileSync(
+      path.join(dir, 'writes.nix'),
+      `{ ... }:
+{
+  programs.spannercg.extended.enable = true;
+  programs.spannercg.extended.package = "pkg";
+  localMirrors.enable = true;
+  programs.scip-python.extended.enable = true;
+}
+`
+    );
+
+    const cg = await CodeGraph.init(dir, { silent: true });
+    await cg.indexAll();
+    try {
+      for (const [q, expected] of [
+        ['programs.spannercg.extended', 'options.programs.spannercg.extended'],
+        ['options.programs.spannercg.extended', 'options.programs.spannercg.extended'],
+        ['localMirrors.enable', 'options.localMirrors.enable'],
+        ['programs.scip-python.extended', 'options.programs.scip-python.extended'],
+      ] as const) {
+        const res = await cg.searchNodes(q, { limit: 10 });
+        expect(res.length).toBeGreaterThan(0);
+        expect(res[0]!.node.name).toBe(expected);
+        expect(res[0]!.node.filePath).toBe('decl.nix');
+      }
+
+      const handler = new ToolHandler(cg);
+      const found = await (handler as unknown as {
+        findAllSymbols(c: CodeGraph, sym: string): Promise<{ nodes: Array<{ name: string; filePath: string }> }>;
+      }).findAllSymbols(cg, 'programs.scip-python.extended');
+      expect(found.nodes.length).toBeGreaterThan(0);
+      expect(found.nodes[0]!.name).toBe('options.programs.scip-python.extended');
+      expect(found.nodes[0]!.filePath).toBe('decl.nix');
+    } finally {
+      cg.destroy();
+    }
   });
 });

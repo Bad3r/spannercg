@@ -327,6 +327,28 @@ export const nixExtractor: LanguageExtractor = {
       return true;
     }
 
+    if (node.type === 'select_expression') {
+      // Only handle the outermost select_expression so chained `a.b.c` emits once.
+      if (node.parent?.type !== 'select_expression' && ctx.nodeStack.length > 0) {
+        const text = getNodeText(node, source).trim();
+        const m = /^(?:(?:config\.)?flake|self)\.((?:nixosModules|homeManagerModules|darwinModules|flakeModules|lib)(?:\.[A-Za-z0-9_'-]+)+)$/.exec(text);
+        const fromNodeId = ctx.nodeStack[ctx.nodeStack.length - 1];
+        if (m && fromNodeId) {
+          ctx.addUnresolvedReference({
+            fromNodeId,
+            referenceName: `flake.${m[1]}`,
+            referenceKind: 'references',
+            line: node.startPosition.row + 1,
+            column: node.startPosition.column,
+          });
+        }
+      }
+      for (const child of node.namedChildren) {
+        ctx.visitNode(child);
+      }
+      return true;
+    }
+
     return false;
   },
 };
