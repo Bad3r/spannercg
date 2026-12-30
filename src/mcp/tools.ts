@@ -922,6 +922,29 @@ function extractQueryTokens(query: string): string[] {
   )].slice(0, 16);
 }
 
+/** Extract tokens that look like file paths or file names (`modules/a/b.nix`,
+ *  `./src/x.ts:12`, `/abs/checkout/src/x.ts`), relative to `projectRoot`. */
+export function extractQueryPaths(query: string, projectRoot: string): string[] {
+  const root = projectRoot.replace(/\\/g, '/').replace(/\/+$/, '') + '/';
+  return [...new Set(
+    query.split(/[\s,;"'`<>]+/)
+      .map((t) => t.replace(/\\/g, '/').replace(/^\(+/, '').replace(/[.:!?)]+$/, '').replace(/:\d+(?:[-:]\d+)?$/, ''))
+      .map((t) => (t.startsWith(root) ? t.slice(root.length) : t).replace(/^(?:\.?\/)+/, ''))
+      .filter((t) => /(?:^|\/)[^/]+\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(t))
+  )].slice(0, 16);
+}
+
+/** True when a Nix node declares or sets the option path `token`, or one of
+ *  its descendants. Rejects the unrelated full-text hits findAllSymbols falls
+ *  back to when no node carries the path. */
+function isNixOptionHit(node: Node, token: string): boolean {
+  if (node.language !== 'nix' || !token.includes('.')) return false;
+  const bare = (s: string) => s.replace(/^(?:options|config)\./, '');
+  const name = bare(node.name);
+  const want = bare(token);
+  return name === want || name.startsWith(want + '.');
+}
+
 export class ToolHandler {
   // Cache of opened SpannerCG instances for cross-project queries
   private projectCache: Map<string, CodeGraph> = new Map();
@@ -3179,7 +3202,11 @@ export class ToolHandler {
     const budget: ExploreOutputBudget = await statsPromise;
     const maxFiles = clamp((args.maxFiles as number) || budget.defaultMaxFiles, 1, 20);
 
-    if (subgraph.nodes.size === 0) {
+    // Files the query names by path. Resolved before the empty check because a
+    // path-only query may match no symbol at all.
+    const namedPathNodes = await this.findFilesNamedInQuery(cg, query);
+
+    if (subgraph.nodes.size === 0 && namedPathNodes.length === 0) {
       return this.textResult(`No relevant code found for "${query}"`);
     }
 
@@ -3336,6 +3363,20 @@ export class ToolHandler {
         // spannercg_node's findSymbolMatches.) Qualified tokens keep findAllSymbols.
         const isQual = /[.\/]|::/.test(t);
         const raw = tierPrefetch?.get(t) ?? (isQual ? (await this.findAllSymbols(cg, t)).nodes : await cg.getNodesByName(t));
+        // Nix options are `variable` nodes, so the CALLABLE filter below would
+        // discard them. Keep findAllSymbols' order (declaration, exact writes,
+        // descendants): body size says nothing about which one was asked for.
+        const optionHits = isQual ? raw.filter((n) => isNixOptionHit(n, t) && !isTestPath(n.filePath)) : [];
+        if (optionHits.length > 0) {
+          const exact = optionHits.filter((n) => n.name.replace(/^(?:options|config)\./, '') === t.replace(/^(?:options|config)\./, ''));
+          const picks = (exact.length > 0 ? exact : optionHits).slice(0, 4);
+          for (const n of picks) {
+            if (!subgraph.nodes.has(n.id)) subgraph.nodes.set(n.id, n);
+            namedSeedIds.add(n.id);
+            tierSeedIds.add(n.id);
+          }
+          continue;
+        }
         let cands = raw
           .filter((n) => CALLABLE.has(n.kind) && !isTestPath(n.filePath))
           .sort((a, b) => (bodyLines(b) > 1 ? 1 : 0) - (bodyLines(a) > 1 ? 1 : 0) || bodyLines(b) - bodyLines(a));
@@ -3409,6 +3450,24 @@ export class ToolHandler {
         }
         for (const n of tierPicks) tierSeedIds.add(n.id);
       }
+    }
+
+    // Named files earn the same tier as named symbols. Their symbols join the
+    // subgraph too: a file too big to ship whole renders as symbol clusters,
+    // and the file node alone is an envelope that forms none.
+    const namedPathFiles = new Set<string>();
+    const NAMED_FILE_SYMBOL_CAP = 60;
+    const namedFileSymbols = await Promise.all(namedPathNodes.map((n) => cg.getNodesInFile(n.filePath)));
+    for (const [i, fileNode] of namedPathNodes.entries()) {
+      namedPathFiles.add(fileNode.filePath);
+      subgraph.nodes.set(fileNode.id, fileNode);
+      namedSeedIds.add(fileNode.id);
+      tierSeedIds.add(fileNode.id);
+      const symbols = namedFileSymbols[i]!
+        .filter((n) => n.kind !== 'file' && n.kind !== 'import' && n.kind !== 'export')
+        .sort((a, b) => a.startLine - b.startLine)
+        .slice(0, NAMED_FILE_SYMBOL_CAP);
+      for (const n of symbols) if (!subgraph.nodes.has(n.id)) subgraph.nodes.set(n.id, n);
     }
 
     // Step 2: Group nodes by file, score by relevance
@@ -3535,7 +3594,7 @@ export class ToolHandler {
     {
       const queryMentionsTests = /\b(test|tests|testing|spec|verify|verifies)\b/i.test(query);
       if (!queryMentionsTests) {
-        const nonLow = relevantFiles.filter(([p]) => !isLowValue(p));
+        const nonLow = relevantFiles.filter(([p]) => !isLowValue(p) || namedPathFiles.has(p));
         if (nonLow.length >= 2) {
           relevantFiles = nonLow;
         }
@@ -5538,6 +5597,28 @@ export class ToolHandler {
     );
     const note = `\n\n> **Note:** Aggregated results across ${ranked.length} symbols named "${symbol}": ${locations.join(', ')}`;
     return { nodes: ranked.map(r => r.node), note };
+  }
+
+  /**
+   * File nodes for the paths a query names. A partial path matches by suffix;
+   * a name shared by more than three files (`default.nix`) is too vague to
+   * act on. Config data files stay out: rendering one whole would expose
+   * values (#383).
+   */
+  private async findFilesNamedInQuery(cg: CodeGraph, query: string): Promise<Node[]> {
+    const MAX_AMBIGUOUS = 3;
+    const found = await Promise.all(
+      extractQueryPaths(query, cg.getProjectRoot()).map(async (p) => {
+        const files = (await cg.getNodesByName(p.slice(p.lastIndexOf('/') + 1)))
+          .filter((n) => n.kind === 'file' && !CONFIG_LEAF_LANGUAGES.has(n.language));
+        const exact = files.filter((n) => n.filePath === p);
+        if (exact.length > 0) return exact;
+        const partial = files.filter((n) => n.filePath.endsWith('/' + p));
+        return partial.length <= MAX_AMBIGUOUS ? partial : [];
+      }),
+    );
+    const byId = new Map(found.flat().map((n) => [n.id, n]));
+    return [...byId.values()];
   }
 
   /**
